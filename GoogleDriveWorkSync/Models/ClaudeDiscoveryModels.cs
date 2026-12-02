@@ -9,11 +9,17 @@ namespace GoogleDriveWorkSync.Models;
 public static class ClaudeDiscoveryCategory
 {
     public const string Context = "Contexto (CLAUDE.md)";
+    public const string Rule = "Reglas";
     public const string Skill = "Skill";
+    public const string Command = "Comandos";
     public const string Agent = "Agente";
+    public const string OutputStyle = "Estilos de Salida";
     public const string ScheduledTask = "Tarea Programada";
     public const string Hook = "Hook";
     public const string Mod = "Mod";
+    public const string Memory = "Memoria";
+    public const string Plan = "Planes";
+    public const string PluginManifest = "Plugins";
     public const string GlobalSetting = "Configuración Global";
     public const string ProjectSetting = "Configuración de Proyecto";
     public const string Keybinding = "Atajos de Teclado";
@@ -21,8 +27,8 @@ public static class ClaudeDiscoveryCategory
 
     public static readonly string[] DisplayOrder =
     {
-        Context, Skill, Agent, ScheduledTask, Hook, Mod,
-        GlobalSetting, ProjectSetting, Keybinding, McpConfig
+        Context, Rule, Skill, Command, Agent, OutputStyle, ScheduledTask, Hook, Mod,
+        Memory, Plan, PluginManifest, GlobalSetting, ProjectSetting, Keybinding, McpConfig
     };
 }
 

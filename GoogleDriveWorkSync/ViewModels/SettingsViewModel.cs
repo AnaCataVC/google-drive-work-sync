@@ -66,6 +66,15 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private string _claudeConfigBucketName = "_claude-config";
 
+    [ObservableProperty]
+    private string _claudeTargetDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    [ObservableProperty]
+    private double _claudeMaxDepth = 4;
+
+    public ObservableCollection<CategoryFilterOption> ClaudeCategoryOptions { get; } = new(
+        ClaudeDiscoveryCategory.DisplayOrder.Select(c => new CategoryFilterOption(c)));
+
     // Testing connection
     [ObservableProperty]
     private bool _isDriveTesting;
@@ -133,6 +142,17 @@ public partial class SettingsViewModel : ObservableObject
         _scheduleService = scheduleService;
         _updateService = updateService;
 
+        foreach (var option in ClaudeCategoryOptions)
+        {
+            option.PropertyChanged += (_, e) =>
+            {
+                if (!_isLoading && e.PropertyName == nameof(CategoryFilterOption.IsChecked))
+                {
+                    ScheduleAutoSave();
+                }
+            };
+        }
+
         LoadSettings();
     }
 
@@ -154,6 +174,15 @@ public partial class SettingsViewModel : ObservableObject
             ClaudeDestinationPrefix = s.ClaudeDestinationPrefix;
             ClaudeNoRepoBucketName = s.ClaudeNoRepoBucketName;
             ClaudeConfigBucketName = s.ClaudeConfigBucketName;
+            ClaudeTargetDirectory = string.IsNullOrWhiteSpace(s.ClaudeTargetDirectory)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                : s.ClaudeTargetDirectory;
+            ClaudeMaxDepth = s.ClaudeMaxDepth >= 1 && s.ClaudeMaxDepth <= 10 ? s.ClaudeMaxDepth : 4;
+
+            foreach (var option in ClaudeCategoryOptions)
+            {
+                option.IsChecked = s.IsClaudeCategoryEnabled(option.Category);
+            }
 
             DriveSyncSources.Clear();
             foreach (var src in s.Sources)
@@ -203,6 +232,12 @@ public partial class SettingsViewModel : ObservableObject
         s.ClaudeDestinationPrefix = ClaudeDestinationPrefix.Trim();
         s.ClaudeNoRepoBucketName = ClaudeNoRepoBucketName.Trim();
         s.ClaudeConfigBucketName = ClaudeConfigBucketName.Trim();
+        s.ClaudeTargetDirectory = ClaudeTargetDirectory.Trim();
+        s.ClaudeMaxDepth = Math.Clamp((int)ClaudeMaxDepth, 1, 10);
+        s.ClaudeDisabledCategories = ClaudeCategoryOptions
+            .Where(o => !o.IsChecked)
+            .Select(o => o.Category)
+            .ToList();
 
         s.Sources = DriveSyncSources
             .Where(src => !string.IsNullOrWhiteSpace(src.LocalFolderPath))
@@ -259,6 +294,11 @@ public partial class SettingsViewModel : ObservableObject
             return;
         }
 
+        ScheduleAutoSave();
+    }
+
+    private void ScheduleAutoSave()
+    {
         // Restart the debounce timer.
         var cts = new CancellationTokenSource();
         var old = Interlocked.Exchange(ref _autoSaveCts, cts);

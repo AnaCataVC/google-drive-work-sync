@@ -220,15 +220,17 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
         foreach (var filter in CategoryFilters)
         {
-            filter.PropertyChanged += (s, e) => ApplyCategoryFilter();
+            filter.PropertyChanged += OnCategoryFilterPropertyChanged;
         }
 
         _driveSyncService.SettingsChanged += (s, e) =>
         {
             RunOnUIThread(() =>
             {
+                if (_suppressSettingsSync) return;
                 LoadDirectoryFromSettings();
-                RefreshStatus();
+                ApplyCategoryFilter();
+                UpdateSelectionState();
             });
         };
 
@@ -247,6 +249,56 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         DiagnosticLogger.RunOnUIThread(action);
     }
 
+    private bool IsCategoryEnabled(string category)
+        => CategoryFilters.FirstOrDefault(f => string.Equals(f.Category, category, StringComparison.OrdinalIgnoreCase))?.IsChecked ?? true;
+
+    private void OnCategoryFilterPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_suppressSettingsSync || e.PropertyName != nameof(CategoryFilterOption.IsChecked))
+            return;
+
+        if (sender is CategoryFilterOption changedFilter)
+        {
+            PersistDisabledCategories();
+            foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, changedFilter.Category, StringComparison.OrdinalIgnoreCase)))
+            {
+                candidate.IsSelected = changedFilter.IsChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+            }
+        }
+
+        ApplyCategoryFilter();
+        UpdateSelectionState();
+    }
+
+    private void PersistDisabledCategories()
+    {
+        var settings = _driveSyncService.Settings;
+        if (settings == null) return;
+
+        var disabled = CategoryFilters
+            .Where(f => !f.IsChecked)
+            .Select(f => f.Category)
+            .ToList();
+
+        var current = settings.ClaudeDisabledCategories ?? new List<string>();
+        if (disabled.Count == current.Count &&
+            disabled.All(d => current.Contains(d, StringComparer.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        _suppressSettingsSync = true;
+        try
+        {
+            settings.ClaudeDisabledCategories = disabled;
+            _driveSyncService.UpdateSettings(settings);
+        }
+        finally
+        {
+            _suppressSettingsSync = false;
+        }
+    }
+
     private void LoadDirectoryFromSettings()
     {
         _suppressSettingsSync = true;
@@ -262,6 +314,18 @@ public partial class ContextDiscoveryViewModel : ObservableObject
                 if (settings.ClaudeMaxDepth >= 1 && settings.ClaudeMaxDepth <= 10)
                 {
                     MaxDepth = settings.ClaudeMaxDepth;
+                }
+                foreach (var filter in CategoryFilters)
+                {
+                    bool shouldBeChecked = settings.IsClaudeCategoryEnabled(filter.Category);
+                    if (filter.IsChecked != shouldBeChecked)
+                    {
+                        filter.IsChecked = shouldBeChecked;
+                        foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, filter.Category, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            candidate.IsSelected = shouldBeChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                        }
+                    }
                 }
             }
         }
@@ -465,7 +529,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
             }
 
             toUpload = Candidates
-                .Where(c => c.IsSelected && !c.IsTrackedByGit)
+                .Where(c => c.IsSelected && !c.IsTrackedByGit && IsCategoryEnabled(c.Category))
                 .Where(c => forceAll || c.SyncStatus != CandidateSyncStatus.UpToDate)
                 .ToList();
 
@@ -680,7 +744,9 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     {
         foreach (var candidate in Candidates)
         {
-            candidate.IsSelected = !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+            candidate.IsSelected = !candidate.IsTrackedByGit &&
+                                   candidate.SyncStatus != CandidateSyncStatus.UpToDate &&
+                                   IsCategoryEnabled(candidate.Category);
         }
         UpdateSelectionState();
     }
@@ -702,7 +768,25 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     [RelayCommand]
     public void ShowAllCategories()
     {
-        foreach (var filter in CategoryFilters) filter.IsChecked = true;
+        _suppressSettingsSync = true;
+        try
+        {
+            foreach (var filter in CategoryFilters) filter.IsChecked = true;
+            foreach (var candidate in Candidates)
+            {
+                if (!candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate)
+                {
+                    candidate.IsSelected = true;
+                }
+            }
+        }
+        finally
+        {
+            _suppressSettingsSync = false;
+        }
+        PersistDisabledCategories();
+        ApplyCategoryFilter();
+        UpdateSelectionState();
     }
 
     public void SelectOnlyCategory(string category)
@@ -749,10 +833,10 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     private void UpdateSelectionState()
     {
         var pendingCandidates = Candidates
-            .Where(c => !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate)
+            .Where(c => !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate && IsCategoryEnabled(c.Category))
             .ToList();
 
-        SelectedCandidatesCount = Candidates.Count(c => c.IsSelected && !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate);
+        SelectedCandidatesCount = Candidates.Count(c => c.IsSelected && !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate && IsCategoryEnabled(c.Category));
         OutOfSyncCandidatesCount = pendingCandidates.Count;
         NewCandidatesCount = pendingCandidates.Count(c => c.SyncStatus == CandidateSyncStatus.New);
         ModifiedCandidatesCount = pendingCandidates.Count(c => c.SyncStatus == CandidateSyncStatus.Modified);
@@ -767,7 +851,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         OutOfSyncCandidatesList.Clear();
         const int maxPreviewItems = 200;
         foreach (var c in Candidates
-            .Where(c => !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate)
+            .Where(c => !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate && IsCategoryEnabled(c.Category))
             .Take(maxPreviewItems))
         {
             string driveRelative = _discoveryService.BuildDriveRelativePath(c);

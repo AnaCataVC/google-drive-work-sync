@@ -406,9 +406,9 @@
                                 <!-- Visibility Filters by Category -->
                                 <StackPanel Spacing="6">
                                     <Grid ColumnDefinitions="*, Auto">
-                                        <TextBlock Grid.Column="0" Text="Mostrar categorías" Style="{StaticResource CaptionTextBlockStyle}"
+                                        <TextBlock Grid.Column="0" Text="Categorías a sincronizar (se guarda automáticamente)" Style="{StaticResource CaptionTextBlockStyle}"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="1" Command="{x:Bind ViewModel.ShowAllCategoriesCommand}" Content="Mostrar todas" Padding="10,4" FontSize="12" />
+                                        <Button Grid.Column="1" Command="{x:Bind ViewModel.ShowAllCategoriesCommand}" Content="Habilitar todas" Padding="10,4" FontSize="12" />
                                     </Grid>
                                     <ItemsControl ItemsSource="{x:Bind ViewModel.CategoryFilters}">
                                         <ItemsControl.ItemsPanel>

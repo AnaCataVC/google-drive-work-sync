@@ -80,4 +80,11 @@ public class DriveSyncSettings
 
     /// <summary>Count of files uploaded in last Claude context sync.</summary>
     public int LastClaudeSyncCount { get; set; }
+
+    /// <summary>Categories excluded by user preference from Claude AI context sync.</summary>
+    public List<string> ClaudeDisabledCategories { get; set; } = new();
+
+    /// <summary>Returns true when the given Claude discovery category is enabled for synchronization.</summary>
+    public bool IsClaudeCategoryEnabled(string category)
+        => ClaudeDisabledCategories == null || !ClaudeDisabledCategories.Contains(category, StringComparer.OrdinalIgnoreCase);
 }

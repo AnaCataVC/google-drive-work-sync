@@ -46,6 +46,9 @@ public class ClaudeDiscoveryServiceTests : IDisposable
     [Theory]
     [InlineData(".git", true)]
     [InlineData("node_modules", true)]
+    [InlineData(".trash", true)]
+    [InlineData("worktrees", true)]
+    [InlineData(".worktrees", true)]
     [InlineData("memory", true)]
     [InlineData("agent-memory", true)]
     [InlineData("plans", true)]
@@ -180,7 +183,7 @@ public class ClaudeDiscoveryServiceTests : IDisposable
     }
 
     [Fact]
-    public async System.Threading.Tasks.Task DiscoverAsync_FindsSkillsAgentsScheduledTasksAndHooks_AndIgnoresMemories()
+    public async System.Threading.Tasks.Task DiscoverAsync_FindsSkillsAgentsScheduledTasksHooksAndMemories_AndIgnoresTranscripts()
     {
         string dotClaudeDir = Path.Combine(_tempDir, ".claude");
 
@@ -200,8 +203,11 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         Directory.CreateDirectory(Path.Combine(dotClaudeDir, "agent-memory", "qa-tester"));
         File.WriteAllText(Path.Combine(dotClaudeDir, "agent-memory", "qa-tester", "MEMORY.md"), "# QA Tester Memory");
 
-        Directory.CreateDirectory(Path.Combine(dotClaudeDir, "projects", "my-project", "memory"));
-        File.WriteAllText(Path.Combine(dotClaudeDir, "projects", "my-project", "memory", "MEMORY.md"), "# Project Memory");
+        // Home auto-memory under ~/.claude/projects/<slug>/memory + session .jsonl transcripts
+        string homeProjectsDir = Path.Combine(_fakeHomeDir, ".claude", "projects", "my-project");
+        Directory.CreateDirectory(Path.Combine(homeProjectsDir, "memory"));
+        File.WriteAllText(Path.Combine(homeProjectsDir, "memory", "MEMORY.md"), "# Project Memory");
+        File.WriteAllText(Path.Combine(homeProjectsDir, "session-123.jsonl"), "{\"transcript\": true}");
 
         var service = CreateService();
         var report = await service.DiscoverAsync(_tempDir, maxDepth: 3);
@@ -218,8 +224,12 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         var hook = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Hook);
         Assert.Equal("hooks/my-hook.ps1", hook.RelativePath);
 
-        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Contains("agent-memory", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Contains("MEMORY.md", StringComparison.OrdinalIgnoreCase));
+        var memories = report.Candidates.Where(c => c.Category == ClaudeDiscoveryCategory.Memory).ToList();
+        Assert.Equal(2, memories.Count);
+        Assert.Contains(memories, m => m.RelativePath == "agent-memory/qa-tester/MEMORY.md");
+        Assert.Contains(memories, m => m.RelativePath == "projects/my-project/memory/MEMORY.md");
+
+        Assert.DoesNotContain(report.Candidates, c => c.FilePath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(report.Candidates, c => c.FilePath.EndsWith("state.json"));
     }
 
@@ -418,5 +428,188 @@ public class ClaudeDiscoveryServiceTests : IDisposable
 
         Assert.False(ClaudeDiscoveryService.IsCandidateAllowed(anthropicFile));
         Assert.False(ClaudeDiscoveryService.IsCandidateAllowed(googleFile));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DiscoverAsync_FindsClaudeLocalRulesCommandsOutputStylesPlansAndPluginManifests()
+    {
+        // Project-level CLAUDE.local.md + .claude/rules, commands, output-styles
+        string workspace = Path.Combine(_tempDir, "workspace");
+        Directory.CreateDirectory(Path.Combine(workspace, ".claude", "rules", "api"));
+        Directory.CreateDirectory(Path.Combine(workspace, ".claude", "commands"));
+        Directory.CreateDirectory(Path.Combine(workspace, ".claude", "output-styles"));
+        File.WriteAllText(Path.Combine(workspace, "CLAUDE.local.md"), "# Local personal instructions");
+        File.WriteAllText(Path.Combine(workspace, ".claude", "CLAUDE.local.md"), "# DotClaude local");
+        File.WriteAllText(Path.Combine(workspace, ".claude", "rules", "api", "endpoints.md"), "# API rules");
+        File.WriteAllText(Path.Combine(workspace, ".claude", "commands", "deploy.md"), "# Deploy command");
+        File.WriteAllText(Path.Combine(workspace, ".claude", "output-styles", "concise.md"), "# Concise style");
+
+        // Home plans and plugin manifests (while ignoring plugins/cache and plugins/.trash)
+        string homeClaude = Path.Combine(_fakeHomeDir, ".claude");
+        Directory.CreateDirectory(Path.Combine(homeClaude, "plans"));
+        Directory.CreateDirectory(Path.Combine(homeClaude, "plugins", "cache"));
+        Directory.CreateDirectory(Path.Combine(homeClaude, "plugins", ".trash"));
+        File.WriteAllText(Path.Combine(homeClaude, "plans", "feature-plan.md"), "# Feature plan");
+        File.WriteAllText(Path.Combine(homeClaude, "plugins", "installed_plugins.json"), "{\"plugins\":[]}");
+        File.WriteAllText(Path.Combine(homeClaude, "plugins", "known_marketplaces.json"), "{\"marketplaces\":[]}");
+        File.WriteAllText(Path.Combine(homeClaude, "plugins", "cache", "cached.json"), "{}");
+        File.WriteAllText(Path.Combine(homeClaude, "plugins", ".trash", "old.json"), "{}");
+
+        var service = CreateService();
+        var report = await service.DiscoverAsync(_tempDir, maxDepth: 4);
+
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Context && c.FilePath.EndsWith("workspace\\CLAUDE.local.md") || c.FilePath.EndsWith("workspace/CLAUDE.local.md"));
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Context && c.RelativePath.EndsWith("CLAUDE.local.md") && c.FilePath.Contains(".claude"));
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Rule && c.RelativePath == "rules/api/endpoints.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Command && c.RelativePath == "commands/deploy.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.OutputStyle && c.RelativePath == "output-styles/concise.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Plan && c.RelativePath == "plans/feature-plan.md");
+
+        var plugins = report.Candidates.Where(c => c.Category == ClaudeDiscoveryCategory.PluginManifest).ToList();
+        Assert.Equal(2, plugins.Count);
+        Assert.Contains(plugins, p => p.RelativePath == "plugins/installed_plugins.json");
+        Assert.Contains(plugins, p => p.RelativePath == "plugins/known_marketplaces.json");
+        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Contains("cache", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Contains(".trash", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DiscoverAsync_SanitizesExpandedMcpConfigs_GlobalDesktopAndProject()
+    {
+        using var scope = new TempSettingsFileScope(Path.Combine(_tempDir, "settings.json"));
+
+        // Global ~/.mcp.json
+        File.WriteAllText(Path.Combine(_fakeHomeDir, ".mcp.json"), """
+        {
+          "mcpServers": {
+            "global-mcp": {
+              "command": "npx",
+              "env": { "API_TOKEN": "secret-global-token" }
+            }
+          }
+        }
+        """);
+
+        // Claude Desktop Windows config under _fakeHomeDir\AppData\Roaming\Claude
+        string desktopDir = Path.Combine(_fakeHomeDir, "AppData", "Roaming", "Claude");
+        Directory.CreateDirectory(desktopDir);
+        File.WriteAllText(Path.Combine(desktopDir, "claude_desktop_config.json"), """
+        {
+          "mcpServers": {
+            "desktop-mcp": {
+              "command": "node",
+              "env": { "AUTH_SECRET": "secret-desktop-value" }
+            }
+          }
+        }
+        """);
+
+        // Project-level .mcp.json
+        string projectDir = Path.Combine(_tempDir, "my-workspace");
+        Directory.CreateDirectory(projectDir);
+        File.WriteAllText(Path.Combine(projectDir, ".mcp.json"), """
+        {
+          "mcpServers": {
+            "project-mcp": {
+              "command": "python",
+              "env": { "DB_PASSWORD": "secret-project-password" }
+            }
+          }
+        }
+        """);
+
+        var service = CreateService();
+        var report = await service.DiscoverAsync(_tempDir, maxDepth: 3);
+
+        var mcpCandidates = report.Candidates.Where(c => c.Category == ClaudeDiscoveryCategory.McpConfig).ToList();
+        Assert.Equal(3, mcpCandidates.Count);
+
+        var globalMcp = Assert.Single(mcpCandidates, c => c.RelativePath == "mcp-global.sanitized.json");
+        var desktopMcp = Assert.Single(mcpCandidates, c => c.RelativePath == "claude-desktop-mcp.sanitized.json");
+        var projectMcp = Assert.Single(mcpCandidates, c => c.RelativePath == "my-workspace/.mcp.json.sanitized.json");
+
+        Assert.Equal("claude-md-unversioned/_claude-config/mcp-global.sanitized.json", service.BuildDriveRelativePath(globalMcp));
+        Assert.Equal("claude-md-unversioned/_claude-config/claude-desktop-mcp.sanitized.json", service.BuildDriveRelativePath(desktopMcp));
+        Assert.Equal("claude-md-unversioned/_sin-repo/my-workspace/.mcp.json.sanitized.json", service.BuildDriveRelativePath(projectMcp));
+
+        foreach (var candidate in mcpCandidates)
+        {
+            string content = File.ReadAllText(candidate.FilePath);
+            Assert.Contains("[REDACTED]", content);
+            Assert.DoesNotContain("secret-global-token", content);
+            Assert.DoesNotContain("secret-desktop-value", content);
+            Assert.DoesNotContain("secret-project-password", content);
+        }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DiscoverAsync_SkipsTrashAndWorktreesEverywhere()
+    {
+        // .trash inside root, inside .claude/skills/.trash, and inside .claude/plugins/.trash
+        Directory.CreateDirectory(Path.Combine(_tempDir, ".trash"));
+        File.WriteAllText(Path.Combine(_tempDir, ".trash", "CLAUDE.md"), "# Trashed root");
+
+        string homeClaude = Path.Combine(_fakeHomeDir, ".claude");
+        Directory.CreateDirectory(Path.Combine(homeClaude, "skills", ".trash", "old-skill"));
+        File.WriteAllText(Path.Combine(homeClaude, "skills", ".trash", "old-skill", "SKILL.md"), "# Trashed skill");
+
+        // Worktrees: .worktrees/, worktrees/, linked git worktree (.git file), and Claude worktree project memory slug
+        Directory.CreateDirectory(Path.Combine(_tempDir, ".worktrees", "feat-a"));
+        File.WriteAllText(Path.Combine(_tempDir, ".worktrees", "feat-a", "CLAUDE.md"), "# Worktree A");
+
+        Directory.CreateDirectory(Path.Combine(_tempDir, "worktrees", "feat-b"));
+        File.WriteAllText(Path.Combine(_tempDir, "worktrees", "feat-b", "CLAUDE.md"), "# Worktree B");
+
+        string linkedWorktree = Path.Combine(_tempDir, "linked-wt");
+        Directory.CreateDirectory(Path.Combine(linkedWorktree, ".claude", "skills", "wt-skill"));
+        File.WriteAllText(Path.Combine(linkedWorktree, ".git"), "gitdir: ../.git/worktrees/linked-wt\n");
+        File.WriteAllText(Path.Combine(linkedWorktree, "CLAUDE.local.md"), "# Linked worktree local");
+        File.WriteAllText(Path.Combine(linkedWorktree, ".claude", "skills", "wt-skill", "SKILL.md"), "# Linked worktree skill");
+
+        string wtMemDir = Path.Combine(homeClaude, "projects", "C--repo--claude-worktrees-feat", "memory");
+        Directory.CreateDirectory(wtMemDir);
+        File.WriteAllText(Path.Combine(wtMemDir, "MEMORY.md"), "# Worktree memory");
+
+        // Valid control file outside .trash and worktrees
+        File.WriteAllText(Path.Combine(_tempDir, "CLAUDE.md"), "# Valid root");
+
+        var service = CreateService();
+        var report = await service.DiscoverAsync(_tempDir, maxDepth: 4);
+
+        var onlyCandidate = Assert.Single(report.Candidates);
+        Assert.Equal(Path.Combine(_tempDir, "CLAUDE.md"), onlyCandidate.FilePath);
+
+        // Also ensure scanning a linked worktree directly as rootPath skips its files
+        var directWorktreeReport = await service.DiscoverAsync(linkedWorktree, maxDepth: 4);
+        Assert.Empty(directWorktreeReport.Candidates);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DiscoverAsync_RespectsDisabledCategoriesFromSettings()
+    {
+        _driveSyncMock.Setup(d => d.Settings).Returns(new DriveSyncSettings
+        {
+            ClaudeDisabledCategories = { ClaudeDiscoveryCategory.Plan, ClaudeDiscoveryCategory.Memory }
+        });
+
+        string homeClaude = Path.Combine(_fakeHomeDir, ".claude");
+        Directory.CreateDirectory(Path.Combine(homeClaude, "plans"));
+        Directory.CreateDirectory(Path.Combine(homeClaude, "skills", "active-skill"));
+        Directory.CreateDirectory(Path.Combine(homeClaude, "projects", "my-proj", "memory"));
+
+        File.WriteAllText(Path.Combine(homeClaude, "plans", "p1.md"), "# Plan");
+        File.WriteAllText(Path.Combine(homeClaude, "projects", "my-proj", "memory", "MEMORY.md"), "# Memory");
+        File.WriteAllText(Path.Combine(homeClaude, "skills", "active-skill", "SKILL.md"), "# Active skill");
+
+        var service = CreateService();
+        var report = await service.DiscoverAsync(_tempDir, maxDepth: 3);
+
+        var plan = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Plan);
+        var memory = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Memory);
+        var skill = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Skill);
+
+        Assert.False(plan.IsSelected);
+        Assert.False(memory.IsSelected);
+        Assert.True(skill.IsSelected);
     }
 }

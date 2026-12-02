@@ -223,6 +223,77 @@ public class ClaudeBatchSyncAndViewModelTests : IDisposable
         Assert.Equal("SKILL.md", vm.OutOfSyncCandidatesList[0].FileName);
     }
 
+    [Fact]
+    public async Task ContextDiscoveryViewModel_UncheckingCategory_PersistsDisabledCategoriesAndExcludesFromPendingCounts()
+    {
+        var discoveryMock = new Mock<IClaudeDiscoveryService>();
+        var driveSyncMock = new Mock<IDriveSyncService>();
+
+        var settings = new DriveSyncSettings
+        {
+            WebAppUrl = "https://script.google.com/macros/s/test/exec",
+            ClaudeTargetDirectory = _testDir,
+            ClaudeMaxDepth = 3
+        };
+
+        driveSyncMock.Setup(s => s.Settings).Returns(settings);
+        driveSyncMock.Setup(s => s.IsConfigured).Returns(true);
+        driveSyncMock.Setup(s => s.LastClaudeSyncErrors).Returns(Array.Empty<SyncErrorItem>());
+        driveSyncMock.Setup(s => s.UpdateSettings(It.IsAny<DriveSyncSettings>()))
+            .Callback<DriveSyncSettings>(updated =>
+            {
+                settings.ClaudeDisabledCategories = updated.ClaudeDisabledCategories;
+                driveSyncMock.Raise(s => s.SettingsChanged += null, EventArgs.Empty);
+            });
+
+        discoveryMock.Setup(d => d.BuildDriveRelativePath(It.IsAny<ClaudeDiscoveryCandidate>()))
+            .Returns((ClaudeDiscoveryCandidate c) => $"claude-md-unversioned/_claude-config/{c.RelativePath}");
+
+        discoveryMock.Setup(d => d.DiscoverAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ClaudeDiscoveryReport
+            {
+                RepositoriesScanned = 1,
+                Candidates = new List<ClaudeDiscoveryCandidate>
+                {
+                    new()
+                    {
+                        FilePath = Path.Combine(_testDir, "CLAUDE.md"),
+                        RelativePath = "CLAUDE.md",
+                        Category = ClaudeDiscoveryCategory.Context,
+                        FileSizeBytes = 100,
+                        SyncStatus = CandidateSyncStatus.New,
+                        IsSelected = true
+                    },
+                    new()
+                    {
+                        FilePath = Path.Combine(_testDir, "plans", "p1.md"),
+                        RelativePath = "plans/p1.md",
+                        Category = ClaudeDiscoveryCategory.Plan,
+                        FileSizeBytes = 200,
+                        SyncStatus = CandidateSyncStatus.New,
+                        IsSelected = true
+                    }
+                }
+            });
+
+        var vm = new ContextDiscoveryViewModel(discoveryMock.Object, driveSyncMock.Object);
+        await vm.DiscoverAsync();
+
+        Assert.Equal(2, vm.OutOfSyncCandidatesCount);
+        Assert.Equal(2, vm.SelectedCandidatesCount);
+
+        var planFilter = vm.CategoryFilters.First(f => f.Category == ClaudeDiscoveryCategory.Plan);
+        planFilter.IsChecked = false;
+
+        Assert.Contains(ClaudeDiscoveryCategory.Plan, settings.ClaudeDisabledCategories);
+        Assert.Equal(1, vm.OutOfSyncCandidatesCount);
+        Assert.Equal(1, vm.SelectedCandidatesCount);
+        Assert.Single(vm.OutOfSyncCandidatesList);
+        Assert.Equal("CLAUDE.md", vm.OutOfSyncCandidatesList[0].FileName);
+        Assert.False(vm.Candidates.First(c => c.Category == ClaudeDiscoveryCategory.Plan).IsSelected);
+        Assert.DoesNotContain(vm.GroupedCandidates, g => g.Category == ClaudeDiscoveryCategory.Plan);
+    }
+
     private sealed class SynchronousProgress<T>(Action<T> handler) : IProgress<T>
     {
         public void Report(T value) => handler(value);
