@@ -159,9 +159,11 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
         string stagingDir = Path.GetDirectoryName(LocalSettingsHelper.SettingsFilePath) ?? Path.GetTempPath();
 
+        var worktreeDirCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
         var homeClaudeDir = Path.Combine(_homeDirectory, ".claude");
         var homeAlreadyCoveredByRoot = string.Equals(Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar), Path.GetFullPath(_homeDirectory).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
-        if (!homeAlreadyCoveredByRoot && Directory.Exists(homeClaudeDir) && !IsInsideTrashOrGitWorktree(homeClaudeDir))
+        if (!homeAlreadyCoveredByRoot && Directory.Exists(homeClaudeDir) && !IsInsideTrashOrGitWorktree(homeClaudeDir, worktreeDirCache))
         {
             CollectFromDotClaudeDir(homeClaudeDir, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude: true);
         }
@@ -169,7 +171,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         // Global MCP configs (sanitized)
         var homeClaudeJson = Path.Combine(_homeDirectory, ".claude.json");
         var sanitizedMcpConfigPath = Path.Combine(stagingDir, "mcp-config.sanitized.json");
-        if (!IsInsideTrashOrGitWorktree(homeClaudeJson) && ExtractSanitizedMcpConfig(homeClaudeJson, sanitizedMcpConfigPath))
+        if (!IsInsideTrashOrGitWorktree(homeClaudeJson, worktreeDirCache) && ExtractSanitizedMcpConfig(homeClaudeJson, sanitizedMcpConfigPath))
         {
             directCandidates.Add(sanitizedMcpConfigPath);
             categoryByPath[sanitizedMcpConfigPath] = ClaudeDiscoveryCategory.McpConfig;
@@ -178,7 +180,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
         var homeMcpJson = Path.Combine(_homeDirectory, ".mcp.json");
         var sanitizedHomeMcpPath = Path.Combine(stagingDir, "mcp-global.sanitized.json");
-        if (!IsInsideTrashOrGitWorktree(homeMcpJson) && ExtractSanitizedMcpConfig(homeMcpJson, sanitizedHomeMcpPath))
+        if (!IsInsideTrashOrGitWorktree(homeMcpJson, worktreeDirCache) && ExtractSanitizedMcpConfig(homeMcpJson, sanitizedHomeMcpPath))
         {
             directCandidates.Add(sanitizedHomeMcpPath);
             categoryByPath[sanitizedHomeMcpPath] = ClaudeDiscoveryCategory.McpConfig;
@@ -188,7 +190,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         var sanitizedDesktopMcpPath = Path.Combine(stagingDir, "claude-desktop-mcp.sanitized.json");
         foreach (var desktopConfigPath in GetClaudeDesktopConfigPaths(_homeDirectory))
         {
-            if (!IsInsideTrashOrGitWorktree(desktopConfigPath) && ExtractSanitizedMcpConfig(desktopConfigPath, sanitizedDesktopMcpPath))
+            if (!IsInsideTrashOrGitWorktree(desktopConfigPath, worktreeDirCache) && ExtractSanitizedMcpConfig(desktopConfigPath, sanitizedDesktopMcpPath))
             {
                 directCandidates.Add(sanitizedDesktopMcpPath);
                 categoryByPath[sanitizedDesktopMcpPath] = ClaudeDiscoveryCategory.McpConfig;
@@ -200,7 +202,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         var excludePatterns = GlobPatternMatcher.Parse(_driveSyncService.Settings?.ExcludedPatterns);
 
         var queue = new Queue<(string Path, int Depth)>();
-        if (!IsInsideTrashOrGitWorktree(rootPath))
+        if (!IsInsideTrashOrGitWorktree(rootPath, worktreeDirCache))
         {
             queue.Enqueue((rootPath, 0));
         }
@@ -247,7 +249,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                     Path.GetFullPath(projectMcpJson),
                     Path.GetFullPath(homeMcpJson),
                     StringComparison.OrdinalIgnoreCase);
-                if (!isHomeMcpDuplicate && File.Exists(projectMcpJson) && !IsInsideTrashOrGitWorktree(projectMcpJson))
+                if (!isHomeMcpDuplicate && File.Exists(projectMcpJson) && !IsInsideTrashOrGitWorktree(projectMcpJson, worktreeDirCache))
                 {
                     string hashHex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(projectMcpJson).ToUpperInvariant())))[..16].ToLowerInvariant();
                     string sanitizedProjectMcpPath = Path.Combine(stagingDir, $"project-mcp-{hashHex}.sanitized.json");
@@ -306,7 +308,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         directCandidates.RemoveAll(file =>
         {
             var effectivePath = originalPathByCandidatePath.TryGetValue(file, out var orig) ? orig : file;
-            return IsInsideTrashOrGitWorktree(effectivePath);
+            return IsInsideTrashOrGitWorktree(effectivePath, worktreeDirCache);
         });
 
         // Files collected outside the BFS (home .claude, .claude subtrees) are filtered here too.
@@ -320,6 +322,8 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         }
 
         var settings = _driveSyncService.Settings;
+        var repoRootCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var gitAncestorCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var file in directCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -329,7 +333,13 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             var fileDir = Path.GetDirectoryName(effectivePath);
             if (string.IsNullOrEmpty(fileDir)) continue;
 
-            string? repoRoot = await GetGitRepoRootAsync(fileDir, cancellationToken);
+            if (!repoRootCache.TryGetValue(fileDir, out string? repoRoot))
+            {
+                repoRoot = HasGitAncestor(fileDir, gitAncestorCache)
+                    ? await GetGitRepoRootAsync(fileDir, cancellationToken)
+                    : null;
+                repoRootCache[fileDir] = repoRoot;
+            }
             if (!string.IsNullOrEmpty(repoRoot))
             {
                 if (!repoCandidateMap.TryGetValue(repoRoot, out var list))
@@ -488,6 +498,9 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
     /// in any ancestor directory).
     /// </summary>
     public static bool IsInsideTrashOrGitWorktree(string filePath)
+        => IsInsideTrashOrGitWorktree(filePath, dirCache: null);
+
+    private static bool IsInsideTrashOrGitWorktree(string filePath, Dictionary<string, bool>? dirCache)
     {
         if (string.IsNullOrWhiteSpace(filePath))
             return false;
@@ -507,21 +520,82 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             }
 
             var dir = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath);
+            var visited = dirCache != null ? new List<string>() : null;
+            bool result = false;
+
             while (!string.IsNullOrEmpty(dir))
             {
+                if (dirCache != null && dirCache.TryGetValue(dir, out bool cached))
+                {
+                    result = cached;
+                    break;
+                }
+
+                visited?.Add(dir);
                 if (File.Exists(Path.Combine(dir, ".git")))
                 {
-                    return true;
+                    result = true;
+                    break;
                 }
                 dir = Path.GetDirectoryName(dir);
             }
+
+            if (dirCache != null && visited != null)
+            {
+                foreach (var v in visited)
+                {
+                    dirCache[v] = result;
+                }
+            }
+
+            return result;
         }
         catch
         {
             return false;
         }
+    }
 
-        return false;
+    private static bool HasGitAncestor(string directory, Dictionary<string, bool> cache)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+            return false;
+
+        try
+        {
+            var dir = Path.GetFullPath(directory);
+            var visited = new List<string>();
+            bool hasGit = false;
+
+            while (!string.IsNullOrEmpty(dir))
+            {
+                if (cache.TryGetValue(dir, out bool cached))
+                {
+                    hasGit = cached;
+                    break;
+                }
+
+                visited.Add(dir);
+                var gitEntry = Path.Combine(dir, ".git");
+                if (Directory.Exists(gitEntry) || File.Exists(gitEntry))
+                {
+                    hasGit = true;
+                    break;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+
+            foreach (var v in visited)
+            {
+                cache[v] = hasGit;
+            }
+
+            return hasGit;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private static IEnumerable<string> GetClaudeDesktopConfigPaths(string homeDirectory)

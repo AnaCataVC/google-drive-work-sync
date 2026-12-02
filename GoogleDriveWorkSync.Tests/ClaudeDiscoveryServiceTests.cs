@@ -612,4 +612,27 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         Assert.False(memory.IsSelected);
         Assert.True(skill.IsSelected);
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DiscoverAsync_SkipsGitProcessCalls_WhenNoGitAncestorExists()
+    {
+        string homeClaude = Path.Combine(_fakeHomeDir, ".claude");
+        for (int i = 0; i < 20; i++)
+        {
+            string skillDir = Path.Combine(homeClaude, "skills", $"skill-{i}");
+            Directory.CreateDirectory(skillDir);
+            File.WriteAllText(Path.Combine(skillDir, "SKILL.md"), $"# Skill {i}");
+        }
+
+        // Passing a nonexistent git binary ensures any unexpected git spawn would fail/cost time
+        var service = new ClaudeDiscoveryService(_driveSyncMock.Object, "nonexistent-git-binary-for-test", _fakeHomeDir);
+        var report = await service.DiscoverAsync(_tempDir, maxDepth: 2);
+
+        Assert.Equal(20, report.Candidates.Count(c => c.Category == ClaudeDiscoveryCategory.Skill));
+
+        var groups = CandidateGroup.BuildFrom(report.Candidates);
+        var skillGroup = Assert.Single(groups);
+        Assert.False(skillGroup.IsExpanded);
+        Assert.Equal($"{ClaudeDiscoveryCategory.Skill} (20)", skillGroup.HeaderDisplay);
+    }
 }

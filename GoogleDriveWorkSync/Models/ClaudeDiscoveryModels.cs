@@ -97,7 +97,9 @@ public class CandidateGroup : ObservableCollection<ClaudeDiscoveryCandidate>
 {
     public string Category { get; }
 
-    private bool _isExpanded = true;
+    public string HeaderDisplay => $"{Category} ({Count})";
+
+    private bool _isExpanded = false;
     public bool IsExpanded
     {
         get => _isExpanded;

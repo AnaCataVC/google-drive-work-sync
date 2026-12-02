@@ -23,6 +23,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     private List<CandidateGroup> _allGroups = new();
     private int _repositoriesScannedCount;
     private bool _suppressSettingsSync;
+    private bool _suppressCandidateSelectionUpdates;
 
     [ObservableProperty]
     private ObservableCollection<ClaudeDiscoveryCandidate> _candidates = new();
@@ -260,10 +261,13 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         if (sender is CategoryFilterOption changedFilter)
         {
             PersistDisabledCategories();
-            foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, changedFilter.Category, StringComparison.OrdinalIgnoreCase)))
+            RunBatchedSelectionUpdate(() =>
             {
-                candidate.IsSelected = changedFilter.IsChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
-            }
+                foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, changedFilter.Category, StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidate.IsSelected = changedFilter.IsChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                }
+            });
         }
 
         ApplyCategoryFilter();
@@ -315,18 +319,21 @@ public partial class ContextDiscoveryViewModel : ObservableObject
                 {
                     MaxDepth = settings.ClaudeMaxDepth;
                 }
-                foreach (var filter in CategoryFilters)
+                RunBatchedSelectionUpdate(() =>
                 {
-                    bool shouldBeChecked = settings.IsClaudeCategoryEnabled(filter.Category);
-                    if (filter.IsChecked != shouldBeChecked)
+                    foreach (var filter in CategoryFilters)
                     {
-                        filter.IsChecked = shouldBeChecked;
-                        foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, filter.Category, StringComparison.OrdinalIgnoreCase)))
+                        bool shouldBeChecked = settings.IsClaudeCategoryEnabled(filter.Category);
+                        if (filter.IsChecked != shouldBeChecked)
                         {
-                            candidate.IsSelected = shouldBeChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                            filter.IsChecked = shouldBeChecked;
+                            foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, filter.Category, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                candidate.IsSelected = shouldBeChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                            }
                         }
                     }
-                }
+                });
             }
         }
         finally
@@ -742,26 +749,35 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     [RelayCommand]
     public void SelectOnlyOutOfSync()
     {
-        foreach (var candidate in Candidates)
+        RunBatchedSelectionUpdate(() =>
         {
-            candidate.IsSelected = !candidate.IsTrackedByGit &&
-                                   candidate.SyncStatus != CandidateSyncStatus.UpToDate &&
-                                   IsCategoryEnabled(candidate.Category);
-        }
+            foreach (var candidate in Candidates)
+            {
+                candidate.IsSelected = !candidate.IsTrackedByGit &&
+                                       candidate.SyncStatus != CandidateSyncStatus.UpToDate &&
+                                       IsCategoryEnabled(candidate.Category);
+            }
+        });
         UpdateSelectionState();
     }
 
     [RelayCommand]
     public void SelectAll()
     {
-        foreach (var candidate in Candidates) candidate.IsSelected = true;
+        RunBatchedSelectionUpdate(() =>
+        {
+            foreach (var candidate in Candidates) candidate.IsSelected = true;
+        });
         UpdateSelectionState();
     }
 
     [RelayCommand]
     public void DeselectAll()
     {
-        foreach (var candidate in Candidates) candidate.IsSelected = false;
+        RunBatchedSelectionUpdate(() =>
+        {
+            foreach (var candidate in Candidates) candidate.IsSelected = false;
+        });
         UpdateSelectionState();
     }
 
@@ -771,14 +787,17 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         _suppressSettingsSync = true;
         try
         {
-            foreach (var filter in CategoryFilters) filter.IsChecked = true;
-            foreach (var candidate in Candidates)
+            RunBatchedSelectionUpdate(() =>
             {
-                if (!candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate)
+                foreach (var filter in CategoryFilters) filter.IsChecked = true;
+                foreach (var candidate in Candidates)
                 {
-                    candidate.IsSelected = true;
+                    if (!candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate)
+                    {
+                        candidate.IsSelected = true;
+                    }
                 }
-            }
+            });
         }
         finally
         {
@@ -791,14 +810,33 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
     public void SelectOnlyCategory(string category)
     {
-        foreach (var candidate in Candidates) candidate.IsSelected = candidate.Category == category;
+        RunBatchedSelectionUpdate(() =>
+        {
+            foreach (var candidate in Candidates) candidate.IsSelected = candidate.Category == category;
+        });
         UpdateSelectionState();
     }
 
     public void SetGroupSelection(CandidateGroup group, bool isSelected)
     {
-        foreach (var candidate in group) candidate.IsSelected = isSelected;
+        RunBatchedSelectionUpdate(() =>
+        {
+            foreach (var candidate in group) candidate.IsSelected = isSelected;
+        });
         UpdateSelectionState();
+    }
+
+    private void RunBatchedSelectionUpdate(Action updateAction)
+    {
+        _suppressCandidateSelectionUpdates = true;
+        try
+        {
+            updateAction();
+        }
+        finally
+        {
+            _suppressCandidateSelectionUpdates = false;
+        }
     }
 
     public void UpdateLastSyncDisplay()
@@ -821,12 +859,12 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
     private void OnCandidatePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_suppressCandidateSelectionUpdates || IsSyncingToDrive)
+            return;
+
         if (e.PropertyName is nameof(ClaudeDiscoveryCandidate.IsSelected) or nameof(ClaudeDiscoveryCandidate.SyncStatus))
         {
-            if (!IsSyncingToDrive)
-            {
-                UpdateSelectionState();
-            }
+            UpdateSelectionState();
         }
     }
 
@@ -848,14 +886,14 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
     private void RebuildOutOfSyncList()
     {
-        OutOfSyncCandidatesList.Clear();
         const int maxPreviewItems = 200;
+        var items = new List<OutOfSyncFile>();
         foreach (var c in Candidates
             .Where(c => !c.IsTrackedByGit && c.SyncStatus != CandidateSyncStatus.UpToDate && IsCategoryEnabled(c.Category))
             .Take(maxPreviewItems))
         {
             string driveRelative = _discoveryService.BuildDriveRelativePath(c);
-            OutOfSyncCandidatesList.Add(new OutOfSyncFile
+            items.Add(new OutOfSyncFile
             {
                 FileName = Path.GetFileName(c.FilePath),
                 FilePath = c.FilePath,
@@ -864,6 +902,8 @@ public partial class ContextDiscoveryViewModel : ObservableObject
                 Reason = c.SyncStatus == CandidateSyncStatus.New ? "Nuevo" : "Modificado"
             });
         }
+
+        OutOfSyncCandidatesList = new ObservableCollection<OutOfSyncFile>(items);
     }
 
     private void RebuildGroups()
@@ -874,15 +914,17 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
     private void ApplyCategoryFilter()
     {
-        GroupedCandidates.Clear();
+        var visibleGroups = new List<CandidateGroup>();
         foreach (var group in _allGroups)
         {
             var filter = CategoryFilters.FirstOrDefault(f => f.Category == group.Category);
             if (filter is null || filter.IsChecked)
             {
-                GroupedCandidates.Add(group);
+                visibleGroups.Add(group);
             }
         }
+
+        GroupedCandidates = new ObservableCollection<CandidateGroup>(visibleGroups);
     }
 
     [RelayCommand(CanExecute = nameof(CanOpenTools))]

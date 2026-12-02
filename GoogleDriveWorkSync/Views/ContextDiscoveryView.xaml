@@ -434,7 +434,7 @@
                                               IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
                                         <Expander.Header>
                                             <Grid ColumnDefinitions="*, Auto, Auto" HorizontalAlignment="Stretch">
-                                                <TextBlock Grid.Column="0" Text="{x:Bind Category}" VerticalAlignment="Center"
+                                                <TextBlock Grid.Column="0" Text="{x:Bind HeaderDisplay}" VerticalAlignment="Center"
                                                            Style="{StaticResource SubtitleTextBlockStyle}" />
                                                 <Button Grid.Column="1" Margin="0,0,8,0" Tag="{x:Bind}" Click="SelectAllInGroup_Click">
                                                     <TextBlock Text="Seleccionar todo" />
