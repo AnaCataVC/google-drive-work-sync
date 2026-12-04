@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET 9 SDK
         uses: actions/setup-dotnet@v4
@@ -78,6 +80,44 @@ jobs:
           }
           Write-Host "Found installer deliverable: $($setupExe.FullName)"
 
+      - name: Generate Release Notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
+          $range = if ($prevTag) { "$prevTag..$tag" } else { $tag }
+          $commits = @(git log $range --no-merges --pretty=format:"%s (%h)" | Where-Object { $_ -and $_ -notmatch '^chore\(release\):' })
+
+          $features = @()
+          $fixes = @()
+          $perf = @()
+          $other = @()
+
+          foreach ($c in $commits) {
+            if ($c -match '^feat(\([^)]+\))?:\s*(.+)$') {
+              $features += "- $($Matches[2])"
+            } elseif ($c -match '^fix(\([^)]+\))?:\s*(.+)$') {
+              $fixes += "- $($Matches[2])"
+            } elseif ($c -match '^perf(\([^)]+\))?:\s*(.+)$') {
+              $perf += "- $($Matches[2])"
+            } else {
+              $other += "- $c"
+            }
+          }
+
+          $lines = @("## What's Changed")
+          if ($features.Count -gt 0) { $lines += "", "### Features", $features }
+          if ($fixes.Count -gt 0) { $lines += "", "### Bug Fixes", $fixes }
+          if ($perf.Count -gt 0) { $lines += "", "### Performance", $perf }
+          if ($other.Count -gt 0) { $lines += "", "### Other Changes", $other }
+          if ($commits.Count -eq 0) { $lines += "", "- Maintenance release." }
+
+          if ($prevTag) {
+            $lines += "", "**Full Changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/$prevTag...$tag"
+          }
+
+          $lines -join "`n" | Set-Content -Path release_notes.md -Encoding utf8
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -85,4 +125,4 @@ jobs:
             releases/GoogleDriveWorkSync-Setup-*.exe
           draft: false
           prerelease: false
-          generate_release_notes: true
+          body_path: release_notes.md
