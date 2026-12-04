@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using GoogleDriveWorkSync.Helpers;
 using GoogleDriveWorkSync.Models;
 using GoogleDriveWorkSync.Services;
 using Xunit;
@@ -131,5 +132,38 @@ public class SyncScheduleServiceTests
         Assert.True(eventFired);
         Assert.True(service.IsRunning);
         Assert.Equal(new TimeSpan(20, 0, 0), service.Settings.ScheduledTime);
+
+        // Reload settings from disk via a new service instance to verify actual persistence
+        LocalSettingsHelper.SettingsFilePath = LocalSettingsHelper.SettingsFilePath;
+        using var reloadedService = new SyncScheduleService();
+        Assert.True(reloadedService.Settings.IsEnabled);
+        Assert.Equal(new TimeSpan(20, 0, 0), reloadedService.Settings.ScheduledTime);
+        Assert.Equal(new List<DayOfWeek> { DayOfWeek.Friday }, reloadedService.Settings.ScheduledDays);
+    }
+
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(8, 30, 0)]
+    [InlineData(18, 0, 0)]
+    [InlineData(23, 59, 0)]
+    public void ScheduleSettings_RoundtripsScheduledTimeThroughLocalSettings(int hours, int minutes, int seconds)
+    {
+        using var tempScope = new TempSettingsFileScope();
+        var expected = new TimeSpan(hours, minutes, seconds);
+
+        using (var writerService = new SyncScheduleService())
+        {
+            writerService.UpdateSettings(new ScheduleSettings
+            {
+                IsEnabled = true,
+                ScheduledTime = expected
+            });
+        }
+
+        // Force reload from the JSON file on disk
+        LocalSettingsHelper.SettingsFilePath = LocalSettingsHelper.SettingsFilePath;
+        using var readerService = new SyncScheduleService();
+        Assert.Equal(expected, readerService.Settings.ScheduledTime);
+        Assert.True(readerService.Settings.IsEnabled);
     }
 }
