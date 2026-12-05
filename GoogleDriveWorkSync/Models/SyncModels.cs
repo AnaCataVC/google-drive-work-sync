@@ -157,6 +157,8 @@ public class HashCacheEntry
     public string? FileId { get; set; }
     public string? DriveRelativePath { get; set; }
     public string? LocalFilePath { get; set; }
+    /// <summary>Hash key that now syncs the same local file under a newer Drive path.</summary>
+    public string? SupersededByKey { get; set; }
 }
 
 /// <summary>

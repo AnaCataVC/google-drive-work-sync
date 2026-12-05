@@ -29,7 +29,10 @@ public class ClaudeDiscoveryServiceTests : IDisposable
             .Returns(CandidateSyncStatus.New);
     }
 
-    private ClaudeDiscoveryService CreateService() => new(_driveSyncMock.Object, "git", _fakeHomeDir);
+    // Staging is redirected so stale-copy cleanup can never touch the real app's staged MCP files.
+    private string StagingDir => Path.Combine(_fakeHomeDir, "_staging");
+
+    private ClaudeDiscoveryService CreateService(string gitExecutable = "git") => new(_driveSyncMock.Object, gitExecutable, _fakeHomeDir, StagingDir);
 
     public void Dispose()
     {
@@ -95,14 +98,16 @@ public class ClaudeDiscoveryServiceTests : IDisposable
     }
 
     [Fact]
-    public async System.Threading.Tasks.Task DiscoverAsync_SkipsVersionedClaudeMdInsideNestedRepo()
+    public async System.Threading.Tasks.Task DiscoverAsync_InsideNestedRepo_SkipsTrackedFilesAndBacksUpUntrackedOnes()
     {
-        // Simulate a nested standard git repo: rootPath/sub-repo/ with .git/ folder
         string subRepoDir = Path.Combine(_tempDir, "sub-repo");
-        Directory.CreateDirectory(Path.Combine(subRepoDir, ".git"));
+        Directory.CreateDirectory(Path.Combine(subRepoDir, ".claude", "skills", "local-skill"));
         File.WriteAllText(Path.Combine(subRepoDir, "CLAUDE.md"), "# Versioned — must NOT be synced");
+        File.WriteAllText(Path.Combine(subRepoDir, "CLAUDE.local.md"), "# Untracked — must be synced");
+        File.WriteAllText(Path.Combine(subRepoDir, ".claude", "skills", "local-skill", "SKILL.md"), "# Untracked skill");
+        GitTestHelper.Run(subRepoDir, "init", "--quiet");
+        GitTestHelper.Run(subRepoDir, "add", "CLAUDE.md");
 
-        // Unversioned CLAUDE.md at rootPath level (no .git there)
         File.WriteAllText(Path.Combine(_tempDir, "CLAUDE.md"), "# Unversioned — must be synced");
 
         var service = CreateService();
@@ -110,7 +115,14 @@ public class ClaudeDiscoveryServiceTests : IDisposable
 
         Assert.Contains(report.Candidates, c => c.FilePath.Equals(
             Path.Combine(_tempDir, "CLAUDE.md"), StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Contains("sub-repo"));
+        Assert.DoesNotContain(report.Candidates, c => c.FilePath.Equals(
+            Path.Combine(subRepoDir, "CLAUDE.md"), StringComparison.OrdinalIgnoreCase));
+
+        var local = Assert.Single(report.Candidates, c => c.FilePath.Equals(
+            Path.Combine(subRepoDir, "CLAUDE.local.md"), StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(subRepoDir, local.RepositoryRoot, ignoreCase: true);
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Skill &&
+                                                c.RelativePath.Replace('\\', '/') == ".claude/skills/local-skill/SKILL.md");
     }
 
     [Fact]
@@ -213,20 +225,20 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         var report = await service.DiscoverAsync(_tempDir, maxDepth: 3);
 
         var skill = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Skill);
-        Assert.Equal("skills/my-skill/SKILL.md", skill.RelativePath);
+        Assert.Equal(".claude/skills/my-skill/SKILL.md", skill.RelativePath);
 
         var agent = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Agent);
-        Assert.Equal("agents/my-agent.md", agent.RelativePath);
+        Assert.Equal(".claude/agents/my-agent.md", agent.RelativePath);
 
         var scheduledTask = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.ScheduledTask);
-        Assert.Equal("scheduled-tasks/my-task/SKILL.md", scheduledTask.RelativePath);
+        Assert.Equal(".claude/scheduled-tasks/my-task/SKILL.md", scheduledTask.RelativePath);
 
         var hook = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Hook);
-        Assert.Equal("hooks/my-hook.ps1", hook.RelativePath);
+        Assert.Equal(".claude/hooks/my-hook.ps1", hook.RelativePath);
 
         var memories = report.Candidates.Where(c => c.Category == ClaudeDiscoveryCategory.Memory).ToList();
         Assert.Equal(2, memories.Count);
-        Assert.Contains(memories, m => m.RelativePath == "agent-memory/qa-tester/MEMORY.md");
+        Assert.Contains(memories, m => m.RelativePath == ".claude/agent-memory/qa-tester/MEMORY.md");
         Assert.Contains(memories, m => m.RelativePath == "projects/my-project/memory/MEMORY.md");
 
         Assert.DoesNotContain(report.Candidates, c => c.FilePath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase));
@@ -413,8 +425,8 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         var report = await service.DiscoverAsync(_tempDir, maxDepth: 3);
 
         var skill = Assert.Single(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Skill);
-        Assert.Equal("skills/local-skill/SKILL.md", skill.RelativePath);
-        Assert.Equal("claude-md-unversioned/_sin-repo/skills/local-skill/SKILL.md", service.BuildDriveRelativePath(skill));
+        Assert.Equal("workspace/.claude/skills/local-skill/SKILL.md", skill.RelativePath);
+        Assert.Equal("claude-md-unversioned/_sin-repo/workspace/.claude/skills/local-skill/SKILL.md", service.BuildDriveRelativePath(skill));
     }
 
     [Fact]
@@ -460,9 +472,9 @@ public class ClaudeDiscoveryServiceTests : IDisposable
 
         Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Context && c.FilePath.EndsWith("workspace\\CLAUDE.local.md") || c.FilePath.EndsWith("workspace/CLAUDE.local.md"));
         Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Context && c.RelativePath.EndsWith("CLAUDE.local.md") && c.FilePath.Contains(".claude"));
-        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Rule && c.RelativePath == "rules/api/endpoints.md");
-        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Command && c.RelativePath == "commands/deploy.md");
-        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.OutputStyle && c.RelativePath == "output-styles/concise.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Rule && c.RelativePath == "workspace/.claude/rules/api/endpoints.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Command && c.RelativePath == "workspace/.claude/commands/deploy.md");
+        Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.OutputStyle && c.RelativePath == "workspace/.claude/output-styles/concise.md");
         Assert.Contains(report.Candidates, c => c.Category == ClaudeDiscoveryCategory.Plan && c.RelativePath == "plans/feature-plan.md");
 
         var plugins = report.Candidates.Where(c => c.Category == ClaudeDiscoveryCategory.PluginManifest).ToList();
@@ -625,7 +637,7 @@ public class ClaudeDiscoveryServiceTests : IDisposable
         }
 
         // Passing a nonexistent git binary ensures any unexpected git spawn would fail/cost time
-        var service = new ClaudeDiscoveryService(_driveSyncMock.Object, "nonexistent-git-binary-for-test", _fakeHomeDir);
+        var service = CreateService("nonexistent-git-binary-for-test");
         var report = await service.DiscoverAsync(_tempDir, maxDepth: 2);
 
         Assert.Equal(20, report.Candidates.Count(c => c.Category == ClaudeDiscoveryCategory.Skill));

@@ -58,7 +58,9 @@ Diseñada con Fluent Design nativo de Windows 11, material translúcido Mica, ej
 ### 5. Detección y Respaldo de Contexto IA (Claude)
 - **Exploración Jerárquica BFS:** Realiza un recorrido en anchura (niveles 1 al 6) por directorios de trabajo, identificando directrices de proyecto (`CLAUDE.md`), habilidades de agentes, prompts de subagentes, hooks y mods (`~/.claude/mods/`).
 - **Paridad Total en Duplicados y Huérfanos:** Examina los candidatos descubiertos de Claude con el motor de duplicados en 3 capas y reconcilia respaldos de contexto huérfanos contra el sistema de archivos local.
-- **Exclusión de Repositorios Git y Worktrees:** Detecta tanto raíces de repositorios estándar (carpeta `.git`) como worktrees vinculados (archivo `.git`), omitiéndolos para evitar clasificar documentación versionada como archivos sin seguimiento.
+- **Repositorios Anidados y Exclusión de Worktrees:** Recorre los repositorios Git anidados para respaldar sus archivos Claude sin versionar (`CLAUDE.local.md`, `.claude/settings.local.json`, `.mcp.json`), mientras `git ls-files` descarta los versionados. Omite worktrees vinculados y submódulos (archivo `.git`).
+- **Rutas en Drive sin Colisiones:** La ruta de cada archivo en Drive se deriva de su ubicación real: los repositorios por su ruta relativa al home, las carpetas `.claude` de proyectos por su ruta bajo la raíz de búsqueda y todo lo de `~/.claude` en el bucket de configuración global. Los archivos que cambian de ruta en Drive se ofrecen como huérfanos para limpiar.
+- **Selección por Archivo Persistente:** Los archivos desmarcados uno a uno o por grupo siguen desmarcados en búsquedas posteriores, incluidas las sincronizaciones programadas.
 - **Filtro de Secretos en Tres Capas:** Defensa en profundidad con nombres en lista negra (`.env`, `credentials.json`, `id_rsa`), escaneo por expresiones regulares en los primeros 64 KB en busca de tokens PAT/SSH/OAuth, y saneamiento estricto de configuraciones MCP.
 - **Detección de Seguimiento en Git:** Consultas en lotes de `git ls-files` para distinguir documentación versionada de notas y scratchpads locales.
 

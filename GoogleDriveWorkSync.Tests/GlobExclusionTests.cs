@@ -193,7 +193,9 @@ public class ClaudeDiscoveryGlobExclusionTests : IDisposable
         driveMock.SetupGet(d => d.Settings).Returns(settings);
         driveMock.Setup(d => d.EvaluateFileStatus(It.IsAny<string>(), It.IsAny<string>())).Returns(CandidateSyncStatus.New);
 
-        var service = new ClaudeDiscoveryService(driveMock.Object, gitExecutable: "git", homeDirectory: _testDir);
+        // Staging is redirected so MCP staging never touches the real app's staged copies.
+        var service = new ClaudeDiscoveryService(driveMock.Object, gitExecutable: "git", homeDirectory: _testDir,
+            stagingDirectory: Path.Combine(_testDir, "_staging"));
         var report = await service.DiscoverAsync(_testDir, maxDepth: 3);
 
         Assert.Contains(report.Candidates, c => c.FilePath.EndsWith(Path.Combine("keep", "CLAUDE.md")));

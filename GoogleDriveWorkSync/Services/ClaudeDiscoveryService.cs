@@ -67,16 +67,36 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         "token", "key", "secret", "password", "auth", "header", "env"
     };
 
+    // Category folders are user-authored trees: only dependency and VCS folders are noise there.
+    // The broader workspace skip list would drop legitimate names such as skills/security or skills/build.
+    private static readonly HashSet<string> CategoryWalkSkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".svn", ".hg", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+        ".trash", "worktrees", ".worktrees"
+    };
+
+    private const string StagedMcpSuffix = ".sanitized.json";
+    private const string GlobalMcpStagedName = "mcp-config.sanitized.json";
+    private const string HomeMcpStagedName = "mcp-global.sanitized.json";
+    private const string DesktopMcpStagedName = "claude-desktop-mcp.sanitized.json";
+    private const string ProjectMcpStagedPrefix = "project-mcp-";
+    private const string StagingManifestName = "mcp-staging-sources.json";
+
     private readonly string _gitExecutable;
     private readonly string _homeDirectory;
+    private readonly string? _stagingDirectory;
     private readonly IDriveSyncService _driveSyncService;
 
-    public ClaudeDiscoveryService(IDriveSyncService driveSyncService, string gitExecutable = "git", string? homeDirectory = null)
+    public ClaudeDiscoveryService(IDriveSyncService driveSyncService, string gitExecutable = "git", string? homeDirectory = null, string? stagingDirectory = null)
     {
         _driveSyncService = driveSyncService;
         _gitExecutable = gitExecutable;
         _homeDirectory = homeDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        _stagingDirectory = stagingDirectory;
     }
+
+    // Resolved on every discovery because the settings path can be redirected after construction.
+    private string StagingDirectory => _stagingDirectory ?? Path.GetDirectoryName(LocalSettingsHelper.SettingsFilePath) ?? Path.GetTempPath();
 
     public string BuildDriveRelativePath(ClaudeDiscoveryCandidate candidate)
     {
@@ -92,9 +112,9 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         bool isGlobalClaudeSource = isGlobalMcpConfig || IsUnderHomeClaude(candidate.FilePath);
         if (!string.IsNullOrEmpty(candidate.RepositoryRoot))
         {
-            projectSegment = Path.GetFileName(candidate.RepositoryRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            projectSegment = BuildRepositorySegment(candidate.RepositoryRoot);
         }
-        else if (isGlobalClaudeSource && candidate.Category != ClaudeDiscoveryCategory.Context && candidate.Category != ClaudeDiscoveryCategory.ProjectSetting)
+        else if (isGlobalClaudeSource && candidate.Category != ClaudeDiscoveryCategory.ProjectSetting)
         {
             projectSegment = string.IsNullOrWhiteSpace(claudeConfigBucket) ? "_claude-config" : claudeConfigBucket.Trim();
         }
@@ -106,6 +126,26 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         string relative = candidate.RelativePath.Replace('\\', '/');
         string prefix = string.IsNullOrWhiteSpace(destinationPrefix) ? "claude-md-unversioned" : destinationPrefix.Trim('/');
         return $"{prefix}/{projectSegment}/{relative}";
+    }
+
+    /// <summary>
+    /// Names a repository by its location rather than its folder name, so two checkouts called
+    /// the same (e.g. a fork and the upstream) never share a Drive folder or a hash-index key.
+    /// Repositories under the home directory use their home-relative path; others use their full
+    /// path without the drive colon.
+    /// </summary>
+    private string BuildRepositorySegment(string repositoryRoot)
+    {
+        var repoFull = Path.GetFullPath(repositoryRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var homeFull = Path.GetFullPath(_homeDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (string.Equals(repoFull, homeFull, StringComparison.OrdinalIgnoreCase))
+            return "_home";
+
+        var relative = Path.GetRelativePath(homeFull, repoFull);
+        bool isUnderHome = !relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative);
+        var segment = isUnderHome ? relative : repoFull.Replace(":", string.Empty);
+        return segment.Replace('\\', '/').Trim('/');
     }
 
     private bool IsUnderHomeClaude(string filePath)
@@ -157,7 +197,8 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         var explicitRelativePath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var originalPathByCandidatePath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        string stagingDir = Path.GetDirectoryName(LocalSettingsHelper.SettingsFilePath) ?? Path.GetTempPath();
+        string stagingDir = StagingDirectory;
+        var stagingManifest = LoadStagingManifest(stagingDir);
 
         var worktreeDirCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
@@ -170,32 +211,65 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
         // Global MCP configs (sanitized)
         var homeClaudeJson = Path.Combine(_homeDirectory, ".claude.json");
-        var sanitizedMcpConfigPath = Path.Combine(stagingDir, "mcp-config.sanitized.json");
-        if (!IsInsideTrashOrGitWorktree(homeClaudeJson, worktreeDirCache) && ExtractSanitizedMcpConfig(homeClaudeJson, sanitizedMcpConfigPath))
+        var sanitizedMcpConfigPath = Path.Combine(stagingDir, GlobalMcpStagedName);
+        var globalMcpResult = IsInsideTrashOrGitWorktree(homeClaudeJson, worktreeDirCache)
+            ? McpStagingResult.SourceUnreadable
+            : StageAndTrack(homeClaudeJson, sanitizedMcpConfigPath, stagingManifest);
+        if (globalMcpResult == McpStagingResult.NotApplicable)
+        {
+            RemoveStagedCopy(sanitizedMcpConfigPath, stagingManifest);
+        }
+        else if (IsStagedCopySyncable(globalMcpResult, sanitizedMcpConfigPath))
         {
             directCandidates.Add(sanitizedMcpConfigPath);
             categoryByPath[sanitizedMcpConfigPath] = ClaudeDiscoveryCategory.McpConfig;
-            explicitRelativePath[sanitizedMcpConfigPath] = "mcp-config.sanitized.json";
+            explicitRelativePath[sanitizedMcpConfigPath] = GlobalMcpStagedName;
         }
 
         var homeMcpJson = Path.Combine(_homeDirectory, ".mcp.json");
-        var sanitizedHomeMcpPath = Path.Combine(stagingDir, "mcp-global.sanitized.json");
-        if (!IsInsideTrashOrGitWorktree(homeMcpJson, worktreeDirCache) && ExtractSanitizedMcpConfig(homeMcpJson, sanitizedHomeMcpPath))
+        var sanitizedHomeMcpPath = Path.Combine(stagingDir, HomeMcpStagedName);
+        var homeMcpResult = IsInsideTrashOrGitWorktree(homeMcpJson, worktreeDirCache)
+            ? McpStagingResult.SourceUnreadable
+            : StageAndTrack(homeMcpJson, sanitizedHomeMcpPath, stagingManifest);
+        if (homeMcpResult == McpStagingResult.NotApplicable)
+        {
+            RemoveStagedCopy(sanitizedHomeMcpPath, stagingManifest);
+        }
+        else if (IsStagedCopySyncable(homeMcpResult, sanitizedHomeMcpPath))
         {
             directCandidates.Add(sanitizedHomeMcpPath);
             categoryByPath[sanitizedHomeMcpPath] = ClaudeDiscoveryCategory.McpConfig;
-            explicitRelativePath[sanitizedHomeMcpPath] = "mcp-global.sanitized.json";
+            explicitRelativePath[sanitizedHomeMcpPath] = HomeMcpStagedName;
         }
 
-        var sanitizedDesktopMcpPath = Path.Combine(stagingDir, "claude-desktop-mcp.sanitized.json");
+        var sanitizedDesktopMcpPath = Path.Combine(stagingDir, DesktopMcpStagedName);
+        bool desktopStaged = false;
+        bool desktopUnreadable = false;
         foreach (var desktopConfigPath in GetClaudeDesktopConfigPaths(_homeDirectory))
         {
-            if (!IsInsideTrashOrGitWorktree(desktopConfigPath, worktreeDirCache) && ExtractSanitizedMcpConfig(desktopConfigPath, sanitizedDesktopMcpPath))
+            if (IsInsideTrashOrGitWorktree(desktopConfigPath, worktreeDirCache)) continue;
+            var desktopResult = StageAndTrack(desktopConfigPath, sanitizedDesktopMcpPath, stagingManifest);
+            desktopUnreadable |= desktopResult == McpStagingResult.SourceUnreadable;
+            if (desktopResult == McpStagingResult.Staged)
+            {
+                desktopStaged = true;
+                directCandidates.Add(sanitizedDesktopMcpPath);
+                categoryByPath[sanitizedDesktopMcpPath] = ClaudeDiscoveryCategory.McpConfig;
+                explicitRelativePath[sanitizedDesktopMcpPath] = DesktopMcpStagedName;
+                break;
+            }
+        }
+        if (!desktopStaged)
+        {
+            if (desktopUnreadable && File.Exists(sanitizedDesktopMcpPath))
             {
                 directCandidates.Add(sanitizedDesktopMcpPath);
                 categoryByPath[sanitizedDesktopMcpPath] = ClaudeDiscoveryCategory.McpConfig;
-                explicitRelativePath[sanitizedDesktopMcpPath] = "claude-desktop-mcp.sanitized.json";
-                break;
+                explicitRelativePath[sanitizedDesktopMcpPath] = DesktopMcpStagedName;
+            }
+            else if (!desktopUnreadable)
+            {
+                RemoveStagedCopy(sanitizedDesktopMcpPath, stagingManifest);
             }
         }
 
@@ -252,8 +326,13 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                 if (!isHomeMcpDuplicate && File.Exists(projectMcpJson) && !IsInsideTrashOrGitWorktree(projectMcpJson, worktreeDirCache))
                 {
                     string hashHex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(projectMcpJson).ToUpperInvariant())))[..16].ToLowerInvariant();
-                    string sanitizedProjectMcpPath = Path.Combine(stagingDir, $"project-mcp-{hashHex}.sanitized.json");
-                    if (ExtractSanitizedMcpConfig(projectMcpJson, sanitizedProjectMcpPath))
+                    string sanitizedProjectMcpPath = Path.Combine(stagingDir, $"{ProjectMcpStagedPrefix}{hashHex}{StagedMcpSuffix}");
+                    var projectResult = StageAndTrack(projectMcpJson, sanitizedProjectMcpPath, stagingManifest);
+                    if (projectResult == McpStagingResult.NotApplicable)
+                    {
+                        RemoveStagedCopy(sanitizedProjectMcpPath, stagingManifest);
+                    }
+                    else if (IsStagedCopySyncable(projectResult, sanitizedProjectMcpPath))
                     {
                         directCandidates.Add(sanitizedProjectMcpPath);
                         categoryByPath[sanitizedProjectMcpPath] = ClaudeDiscoveryCategory.McpConfig;
@@ -290,11 +369,10 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                     if (IsHomeAppDataDirectory(sub))
                         continue;
 
-                    // Skip subdirectories that are themselves git repository roots
-                    // (standard repos have a .git directory; worktrees have a .git file).
-                    // This prevents the BFS from descending into nested repos or linked
-                    // worktrees and picking up versioned CLAUDE.md files as untracked.
-                    if (IsGitRepoRoot(sub))
+                    // Nested repositories are walked so their untracked Claude files are backed up;
+                    // tracked files are dropped later through `git ls-files`. A .git *file* marks a
+                    // linked worktree or submodule, whose content belongs to another checkout.
+                    if (File.Exists(Path.Combine(sub, ".git")))
                         continue;
                     if (excludePatterns.IsExcluded(Path.GetRelativePath(rootPath, sub), isDirectory: true))
                         continue;
@@ -321,9 +399,12 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             });
         }
 
+        RemoveStagedCopiesWithMissingSource(stagingManifest);
+        directCandidates.RemoveAll(file => originalPathByCandidatePath.ContainsKey(file) && !File.Exists(file));
+        SaveStagingManifest(stagingDir, stagingManifest);
+
         var settings = _driveSyncService.Settings;
         var repoRootCache = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        var gitAncestorCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var file in directCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -333,13 +414,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             var fileDir = Path.GetDirectoryName(effectivePath);
             if (string.IsNullOrEmpty(fileDir)) continue;
 
-            if (!repoRootCache.TryGetValue(fileDir, out string? repoRoot))
-            {
-                repoRoot = HasGitAncestor(fileDir, gitAncestorCache)
-                    ? await GetGitRepoRootAsync(fileDir, cancellationToken)
-                    : null;
-                repoRootCache[fileDir] = repoRoot;
-            }
+            string? repoRoot = FindRepositoryRoot(fileDir, repoRootCache);
             if (!string.IsNullOrEmpty(repoRoot))
             {
                 if (!repoCandidateMap.TryGetValue(repoRoot, out var list))
@@ -368,6 +443,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
                 string category = categoryByPath.TryGetValue(file, out var cat) ? cat : ClaudeDiscoveryCategory.Context;
                 bool isCategoryEnabled = settings?.IsClaudeCategoryEnabled(category) ?? true;
+                bool isFileExcluded = settings?.IsClaudeFileExcluded(file) ?? false;
 
                 var candidate = new ClaudeDiscoveryCandidate
                 {
@@ -383,7 +459,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                 // Classify with hash cache
                 string drivePath = BuildDriveRelativePath(candidate);
                 candidate.SyncStatus = _driveSyncService.EvaluateFileStatus(candidate.FilePath, drivePath);
-                candidate.IsSelected = isCategoryEnabled && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                candidate.IsSelected = isCategoryEnabled && !isFileExcluded && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
 
                 report.Candidates.Add(candidate);
             }
@@ -418,6 +494,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                     : relPath;
                 string category = categoryByPath.TryGetValue(absPath, out var candidateCategory) ? candidateCategory : ClaudeDiscoveryCategory.Context;
                 bool isCategoryEnabled = settings?.IsClaudeCategoryEnabled(category) ?? true;
+                bool isFileExcluded = settings?.IsClaudeFileExcluded(absPath) ?? false;
 
                 var candidate = new ClaudeDiscoveryCandidate
                 {
@@ -432,13 +509,14 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
                 string drivePath = BuildDriveRelativePath(candidate);
                 candidate.SyncStatus = _driveSyncService.EvaluateFileStatus(candidate.FilePath, drivePath);
-                candidate.IsSelected = isCategoryEnabled && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                candidate.IsSelected = isCategoryEnabled && !isFileExcluded && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
 
                 report.Candidates.Add(candidate);
             }
         }
 
         report.UntrackedCandidatesCount = report.Candidates.Count;
+        _driveSyncService.PersistPendingHashIndexChanges();
         return report;
     }
 
@@ -556,30 +634,34 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         }
     }
 
-    private static bool HasGitAncestor(string directory, Dictionary<string, bool> cache)
+    /// <summary>
+    /// Returns the nearest ancestor of <paramref name="directory"/> holding a <c>.git</c> entry, or null.
+    /// Read from the filesystem rather than <c>git rev-parse</c> so a file's Drive path does not
+    /// change between runs depending on whether git could answer.
+    /// </summary>
+    private static string? FindRepositoryRoot(string directory, Dictionary<string, string?> cache)
     {
         if (string.IsNullOrWhiteSpace(directory))
-            return false;
+            return null;
 
         try
         {
             var dir = Path.GetFullPath(directory);
             var visited = new List<string>();
-            bool hasGit = false;
+            string? repoRoot = null;
 
             while (!string.IsNullOrEmpty(dir))
             {
-                if (cache.TryGetValue(dir, out bool cached))
+                if (cache.TryGetValue(dir, out var cached))
                 {
-                    hasGit = cached;
+                    repoRoot = cached;
                     break;
                 }
 
                 visited.Add(dir);
-                var gitEntry = Path.Combine(dir, ".git");
-                if (Directory.Exists(gitEntry) || File.Exists(gitEntry))
+                if (IsGitRepoRoot(dir))
                 {
-                    hasGit = true;
+                    repoRoot = dir;
                     break;
                 }
                 dir = Path.GetDirectoryName(dir);
@@ -587,14 +669,14 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
 
             foreach (var v in visited)
             {
-                cache[v] = hasGit;
+                cache[v] = repoRoot;
             }
 
-            return hasGit;
+            return repoRoot;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return true;
+            return null;
         }
     }
 
@@ -772,26 +854,29 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         var dotClaudeRefs = Path.Combine(dotClaudeDir, "references");
         if (Directory.Exists(dotClaudeRefs))
         {
-            foreach (var f in SafeEnumerateFilesRecursive(dotClaudeRefs, 3))
+            foreach (var f in SafeEnumerateFilesRecursive(dotClaudeRefs, 3, IsCategoryWalkDirectorySkipped))
             {
-                if (IsCandidateAllowed(f)) directCandidates.Add(f);
+                if (!IsCandidateAllowed(f)) continue;
+                directCandidates.Add(f);
+                // Home references live outside the scan root when the root is not the home folder.
+                if (isHomeClaude) explicitRelativePath[f] = Path.GetRelativePath(dotClaudeDir, f).Replace('\\', '/');
             }
         }
 
-        CollectCategoryFiles(dotClaudeDir, "rules", 3, ClaudeDiscoveryCategory.Rule, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "skills", 3, ClaudeDiscoveryCategory.Skill, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "commands", 3, ClaudeDiscoveryCategory.Command, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "agents", 1, ClaudeDiscoveryCategory.Agent, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "output-styles", 2, ClaudeDiscoveryCategory.OutputStyle, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "scheduled-tasks", 3, ClaudeDiscoveryCategory.ScheduledTask, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "hooks", 1, ClaudeDiscoveryCategory.Hook, IsHookScriptAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "mods", 4, ClaudeDiscoveryCategory.Mod, IsModFileAllowed, directCandidates, categoryByPath, explicitRelativePath);
-        CollectCategoryFiles(dotClaudeDir, "agent-memory", 3, ClaudeDiscoveryCategory.Memory, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
+        CollectCategoryFiles(dotClaudeDir, "rules", 3, ClaudeDiscoveryCategory.Rule, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "skills", 3, ClaudeDiscoveryCategory.Skill, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "commands", 3, ClaudeDiscoveryCategory.Command, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "agents", 1, ClaudeDiscoveryCategory.Agent, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "output-styles", 2, ClaudeDiscoveryCategory.OutputStyle, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "scheduled-tasks", 3, ClaudeDiscoveryCategory.ScheduledTask, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "hooks", 1, ClaudeDiscoveryCategory.Hook, IsHookScriptAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "mods", 4, ClaudeDiscoveryCategory.Mod, IsModFileAllowed, IsDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
+        CollectCategoryFiles(dotClaudeDir, "agent-memory", 3, ClaudeDiscoveryCategory.Memory, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
 
         if (isHomeClaude)
         {
             CollectHomeProjectMemories(dotClaudeDir, directCandidates, categoryByPath, explicitRelativePath);
-            CollectCategoryFiles(dotClaudeDir, "plans", 2, ClaudeDiscoveryCategory.Plan, IsCandidateAllowed, directCandidates, categoryByPath, explicitRelativePath);
+            CollectCategoryFiles(dotClaudeDir, "plans", 2, ClaudeDiscoveryCategory.Plan, IsCandidateAllowed, IsCategoryWalkDirectorySkipped, directCandidates, categoryByPath, explicitRelativePath, isHomeClaude);
             CollectPluginManifest(dotClaudeDir, "installed_plugins.json", directCandidates, categoryByPath, explicitRelativePath);
             CollectPluginManifest(dotClaudeDir, "known_marketplaces.json", directCandidates, categoryByPath, explicitRelativePath);
 
@@ -840,7 +925,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                 if (memoryDirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     continue;
 
-                foreach (var f in SafeEnumerateFilesRecursive(memoryDir, 2))
+                foreach (var f in SafeEnumerateFilesRecursive(memoryDir, 2, IsCategoryWalkDirectorySkipped))
                 {
                     if (!IsCandidateAllowed(f)) continue;
 
@@ -868,29 +953,43 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         explicitRelativePath[filePath] = $"plugins/{fileName}";
     }
 
-    public static bool ExtractSanitizedMcpConfig(string claudeJsonPath, string outputPath)
+    private enum McpStagingResult
     {
+        Staged,
+        NotApplicable,
+        SourceUnreadable
+    }
+
+    public static bool ExtractSanitizedMcpConfig(string claudeJsonPath, string outputPath)
+        => StageSanitizedMcpConfig(claudeJsonPath, outputPath) == McpStagingResult.Staged;
+
+    private static McpStagingResult StageSanitizedMcpConfig(string claudeJsonPath, string outputPath)
+    {
+        if (!File.Exists(claudeJsonPath)) return McpStagingResult.NotApplicable;
+
+        string json;
         try
         {
-            if (!File.Exists(claudeJsonPath)) return false;
-
-            using var stream = File.OpenRead(claudeJsonPath);
+            using var stream = new FileStream(claudeJsonPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var doc = JsonDocument.Parse(stream);
             var root = doc.RootElement;
 
             var sanitized = new JsonObject();
 
-            if (root.TryGetProperty("mcpServers", out var globalServers) && globalServers.ValueKind == JsonValueKind.Object)
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("mcpServers", out var globalServers) && globalServers.ValueKind == JsonValueKind.Object)
             {
                 sanitized["mcpServers"] = SanitizeMcpJsonNode(JsonNode.Parse(globalServers.GetRawText()));
             }
 
-            if (root.TryGetProperty("projects", out var projects) && projects.ValueKind == JsonValueKind.Object)
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("projects", out var projects) && projects.ValueKind == JsonValueKind.Object)
             {
                 var perProjectServers = new JsonObject();
                 foreach (var project in projects.EnumerateObject())
                 {
-                    if (project.Value.TryGetProperty("mcpServers", out var projServers) &&
+                    if (project.Value.ValueKind == JsonValueKind.Object &&
+                        project.Value.TryGetProperty("mcpServers", out var projServers) &&
                         projServers.ValueKind == JsonValueKind.Object &&
                         projServers.EnumerateObject().Any())
                     {
@@ -904,13 +1003,28 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                 }
             }
 
-            if (sanitized.Count == 0) return false;
+            if (sanitized.Count == 0) return McpStagingResult.NotApplicable;
 
-            string json = sanitized.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            json = sanitized.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        }
+        catch (Exception ex)
+        {
+            // Malformed content (truncated mid-write, duplicate keys) must not abort discovery.
+            DiagnosticLogger.LogCrash("ClaudeDiscoveryService_StageSanitizedMcpConfig", ex, $"No se pudo leer la configuración MCP: {claudeJsonPath}");
+            return McpStagingResult.SourceUnreadable;
+        }
 
-            if (MatchesAnySecretPattern(json, InfrastructureSecretPatterns) || MatchesAnySecretPattern(json, McpValueSecretPatterns))
+        if (MatchesAnySecretPattern(json, InfrastructureSecretPatterns) || MatchesAnySecretPattern(json, McpValueSecretPatterns))
+        {
+            return McpStagingResult.NotApplicable;
+        }
+
+        try
+        {
+            // Rewriting identical content would bump the timestamp and force a re-hash on every scan.
+            if (File.Exists(outputPath) && string.Equals(File.ReadAllText(outputPath), json, StringComparison.Ordinal))
             {
-                return false;
+                return McpStagingResult.Staged;
             }
 
             var dir = Path.GetDirectoryName(outputPath);
@@ -919,11 +1033,99 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             string tempPath = $"{outputPath}.{Guid.NewGuid():N}.tmp";
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, outputPath, overwrite: true);
-            return true;
+            return McpStagingResult.Staged;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return McpStagingResult.SourceUnreadable;
+        }
+    }
+
+    /// <summary>
+    /// Stages one MCP config and records which source produced it in the staging manifest.
+    /// </summary>
+    private static McpStagingResult StageAndTrack(string sourcePath, string stagedPath, Dictionary<string, string> manifest)
+    {
+        var result = StageSanitizedMcpConfig(sourcePath, stagedPath);
+        if (result == McpStagingResult.Staged)
+        {
+            manifest[Path.GetFullPath(stagedPath)] = Path.GetFullPath(sourcePath);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Claude rewrites these configs while running, so an unreadable source keeps syncing the previous
+    /// staged copy instead of looking like a deleted config.
+    /// </summary>
+    private static bool IsStagedCopySyncable(McpStagingResult result, string stagedPath)
+        => result == McpStagingResult.Staged ||
+           (result == McpStagingResult.SourceUnreadable && File.Exists(stagedPath));
+
+    /// <summary>
+    /// Deletes a staged copy whose source no longer yields one. While a staged copy exists, orphan
+    /// detection treats its Drive copy as live, so a removed config would otherwise stay on Drive forever.
+    /// </summary>
+    private static void RemoveStagedCopy(string stagedPath, Dictionary<string, string> manifest)
+    {
+        manifest.Remove(Path.GetFullPath(stagedPath));
+        try
+        {
+            if (File.Exists(stagedPath)) File.Delete(stagedPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DiagnosticLogger.LogCrash("ClaudeDiscoveryService_RemoveStagedCopy", ex, $"No se pudo eliminar la copia MCP obsoleta: {stagedPath}");
+        }
+    }
+
+    /// <summary>
+    /// Removes staged project copies whose source file is gone. Decided by the source's existence,
+    /// never by whether this walk reached it: a narrower root, a lower depth, an exclusion or a
+    /// skipped directory must not turn a live config into an orphan.
+    /// </summary>
+    private static void RemoveStagedCopiesWithMissingSource(Dictionary<string, string> manifest)
+    {
+        foreach (var (stagedPath, sourcePath) in manifest.ToList())
+        {
+            if (!File.Exists(sourcePath))
+            {
+                RemoveStagedCopy(stagedPath, manifest);
+            }
+        }
+    }
+
+    private static Dictionary<string, string> LoadStagingManifest(string stagingDir)
+    {
+        var path = Path.Combine(stagingDir, StagingManifestName);
+        try
+        {
+            if (File.Exists(path))
+            {
+                var loaded = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
+                if (loaded != null) return new Dictionary<string, string>(loaded, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            DiagnosticLogger.LogCrash("ClaudeDiscoveryService_LoadStagingManifest", ex, $"No se pudo leer el manifiesto de staging: {path}");
+        }
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static void SaveStagingManifest(string stagingDir, Dictionary<string, string> manifest)
+    {
+        var path = Path.Combine(stagingDir, StagingManifestName);
+        try
+        {
+            Directory.CreateDirectory(stagingDir);
+            string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DiagnosticLogger.LogCrash("ClaudeDiscoveryService_SaveStagingManifest", ex, $"No se pudo guardar el manifiesto de staging: {path}");
         }
     }
 
@@ -1000,9 +1202,11 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         int maxDepth,
         string category,
         Func<string, bool> isAllowed,
+        Func<string, bool> isDirectorySkipped,
         List<string> directCandidates,
         Dictionary<string, string> categoryByPath,
-        Dictionary<string, string> explicitRelativePath)
+        Dictionary<string, string> explicitRelativePath,
+        bool isHomeClaude)
     {
         var folder = Path.Combine(dotClaudeDir, subfolderName);
         if (!Directory.Exists(folder))
@@ -1010,15 +1214,20 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
             return;
         }
 
-        foreach (var f in SafeEnumerateFilesRecursive(folder, maxDepth))
+        foreach (var f in SafeEnumerateFilesRecursive(folder, maxDepth, isDirectorySkipped))
         {
             if (!isAllowed(f)) continue;
 
             directCandidates.Add(f);
             categoryByPath[f] = category;
-            explicitRelativePath[f] = Path.GetRelativePath(dotClaudeDir, f).Replace('\\', '/');
+            // Project .claude folders keep their path under the scan root: a .claude-relative path
+            // would map every project's skills/foo/SKILL.md to the same Drive file.
+            if (isHomeClaude) explicitRelativePath[f] = Path.GetRelativePath(dotClaudeDir, f).Replace('\\', '/');
         }
     }
+
+    private static bool IsCategoryWalkDirectorySkipped(string dirName)
+        => CategoryWalkSkippedDirectories.Contains(dirName);
 
     private static IEnumerable<string> SafeEnumerateFiles(string dirPath, string searchPattern)
     {
@@ -1032,7 +1241,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         }
     }
 
-    private static IEnumerable<string> SafeEnumerateFilesRecursive(string rootDir, int maxDepth)
+    private static IEnumerable<string> SafeEnumerateFilesRecursive(string rootDir, int maxDepth, Func<string, bool> isDirectorySkipped)
     {
         var results = new List<string>();
         var queue = new Queue<(string Path, int Depth)>();
@@ -1058,8 +1267,7 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
                 {
                     var dirInfo = new DirectoryInfo(sub);
                     if (!dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
-                        !IsDirectorySkipped(dirInfo.Name) &&
-                        !IsGitRepoRoot(sub))
+                        !isDirectorySkipped(dirInfo.Name))
                     {
                         queue.Enqueue((sub, depth + 1));
                     }
@@ -1069,45 +1277,6 @@ public class ClaudeDiscoveryService : IClaudeDiscoveryService
         }
 
         return results;
-    }
-
-    public async Task<string?> GetGitRepoRootAsync(string directory, CancellationToken cancellationToken)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = _gitExecutable,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        startInfo.ArgumentList.Add("-C");
-        startInfo.ArgumentList.Add(directory);
-        startInfo.ArgumentList.Add("rev-parse");
-        startInfo.ArgumentList.Add("--show-toplevel");
-
-        try
-        {
-            using var process = Process.Start(startInfo);
-            if (process == null) return null;
-
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
-            var stdout = await stdoutTask;
-            await stderrTask;
-
-            if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
-            {
-                var repoRoot = stdout.Trim().Replace('/', Path.DirectorySeparatorChar);
-                return Directory.Exists(repoRoot) ? repoRoot : Path.GetFullPath(repoRoot);
-            }
-            return null;
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     public async Task<HashSet<string>> GetTrackedFilesAsync(

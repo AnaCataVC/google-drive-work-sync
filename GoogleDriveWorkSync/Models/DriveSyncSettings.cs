@@ -87,4 +87,11 @@ public class DriveSyncSettings
     /// <summary>Returns true when the given Claude discovery category is enabled for synchronization.</summary>
     public bool IsClaudeCategoryEnabled(string category)
         => ClaudeDisabledCategories == null || !ClaudeDisabledCategories.Contains(category, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Local paths of Claude files the user unchecked; scheduled syncs keep them deselected.</summary>
+    public List<string> ClaudeExcludedFiles { get; set; } = new();
+
+    /// <summary>Returns true when the user excluded the given Claude file from synchronization.</summary>
+    public bool IsClaudeFileExcluded(string filePath)
+        => ClaudeExcludedFiles != null && ClaudeExcludedFiles.Contains(filePath, StringComparer.OrdinalIgnoreCase);
 }

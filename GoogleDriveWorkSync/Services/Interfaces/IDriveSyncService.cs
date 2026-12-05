@@ -56,6 +56,8 @@ public interface IDriveSyncService
 
     // Helpers for checking if candidate or individual file is out of sync
     CandidateSyncStatus EvaluateFileStatus(string filePath, string destinationKey);
+    /// <summary>Saves index updates made by <see cref="EvaluateFileStatus"/>; call once per discovery.</summary>
+    void PersistPendingHashIndexChanges();
     void SaveKnownHash(string hashKey, string hash, FileInfo? fileInfo = null, string? fileId = null, string? driveRelativePath = null, string? localFilePath = null);
     string ComputeSha256(string filePath);
 

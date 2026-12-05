@@ -43,6 +43,7 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
     private readonly bool _ownsClient;
     private readonly SemaphoreSlim _uploadSemaphore = new(1, 1);
     private readonly object _hashLock = new();
+    private bool _hashIndexDirty;
     private readonly object _errorLock = new();
     private readonly List<SyncErrorItem> _lastSyncErrors = new();
     private readonly List<SyncErrorItem> _lastClaudeSyncErrors = new();
@@ -631,7 +632,7 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
 
                 if (classification.Outcome == FileClassificationOutcome.MetadataStale)
                 {
-                    SetKnownHash(drivePath, classification.Hash!, classification.StatFileInfo, driveRelativePath: drivePath, localFilePath: candidate.FilePath);
+                    RefreshKnownMetadata(drivePath, classification.StatFileInfo!);
                     DiagnosticLogger.RunOnUIThread(() => candidate.SyncStatus = CandidateSyncStatus.UpToDate);
                 }
 
@@ -710,6 +711,13 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
 
                     var completedItems = await ProcessBatchAsync(batch, summary, currentRunErrors, token, emitGlobalReport: false);
                     processedPending += batch.Count;
+
+                    var succeededPaths = new HashSet<string>(completedItems.Where(c => c.Success).Select(c => c.FilePath), StringComparer.OrdinalIgnoreCase);
+                    foreach (var uploaded in batch.Where(b => succeededPaths.Contains(b.FilePath)))
+                    {
+                        MarkSupersededClaudeEntries(uploaded.HashKey, uploaded.FilePath);
+                    }
+                    PersistPendingHashIndexChanges();
 
                     DiagnosticLogger.RunOnUIThread(() =>
                     {
@@ -1068,11 +1076,14 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
     {
         if (!File.Exists(filePath)) return CandidateSyncStatus.New;
 
-        var fileInfo = new FileInfo(filePath);
+        // Metadata is captured before hashing (see ClassifyFile) so a concurrent write is never
+        // recorded as confirmed.
+        var fileInfo = SnapshotFileInfo(filePath);
         string? cachedHash = GetKnownHash(destinationKey);
 
         if (cachedHash != null && IsMetadataConfirmed(destinationKey, filePath, fileInfo.Length))
         {
+            ClaimCurrentClaudeKey(destinationKey, filePath);
             return CandidateSyncStatus.UpToDate;
         }
 
@@ -1081,10 +1092,104 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
             return CandidateSyncStatus.New;
         }
 
-        string currentHash = ComputeSha256(filePath);
-        return string.Equals(cachedHash, currentHash, StringComparison.OrdinalIgnoreCase)
-            ? CandidateSyncStatus.UpToDate
-            : CandidateSyncStatus.Modified;
+        ClaimCurrentClaudeKey(destinationKey, filePath);
+
+        string currentHash;
+        try
+        {
+            currentHash = ComputeSha256(filePath);
+        }
+        catch (Exception ex)
+        {
+            // A locked file must neither abort the whole scan nor pass as unchanged: reporting it as
+            // modified sends it to the sync, which records the read failure as a per-file error.
+            DiagnosticLogger.LogCrash("DriveSyncService_EvaluateFileStatus", ex, $"No se pudo calcular hash (archivo bloqueado o sin permiso): {filePath}");
+            return CandidateSyncStatus.Modified;
+        }
+
+        if (!string.Equals(cachedHash, currentHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return CandidateSyncStatus.Modified;
+        }
+
+        // Same content with a new timestamp: record the timestamp, or the file is re-hashed on every scan.
+        RefreshKnownMetadata(destinationKey, fileInfo);
+        return CandidateSyncStatus.UpToDate;
+    }
+
+    public void PersistPendingHashIndexChanges()
+    {
+        lock (_hashLock)
+        {
+            if (!_hashIndexDirty) return;
+            SaveHashIndex();
+            _hashIndexDirty = false;
+        }
+    }
+
+    /// <summary>
+    /// Updates timestamp and size of an existing entry in place, keeping its FileId and paths,
+    /// which restore and orphan detection rely on.
+    /// </summary>
+    private void RefreshKnownMetadata(string hashKey, FileInfo statFileInfo)
+    {
+        lock (_hashLock)
+        {
+            if (!_hashIndex.TryGetValue(hashKey, out var entry)) return;
+            entry.LastWriteTimeUtcTicks = statFileInfo.LastWriteTimeUtc.Ticks;
+            entry.FileSize = statFileInfo.Length;
+            _hashIndexDirty = true;
+        }
+    }
+
+    /// <summary>
+    /// Records that <paramref name="currentKey"/> is where the local file syncs today: an earlier
+    /// supersession of it is lifted (for example after a setting is reverted) and other entries for
+    /// the same file are superseded. Only keys already on Drive claim, so an older copy is never
+    /// offered for removal before its replacement exists.
+    /// </summary>
+    private void ClaimCurrentClaudeKey(string currentKey, string localFilePath)
+    {
+        lock (_hashLock)
+        {
+            if (!_hashIndex.TryGetValue(currentKey, out var current)) return;
+            if (current.SupersededByKey != null)
+            {
+                current.SupersededByKey = null;
+                _hashIndexDirty = true;
+            }
+        }
+        MarkSupersededClaudeEntries(currentKey, localFilePath);
+    }
+
+    /// <summary>
+    /// Flags other Claude entries that pointed at the same local file under an older Drive path
+    /// (layout or settings change), so orphan detection offers to remove the stale Drive copy.
+    /// </summary>
+    private void MarkSupersededClaudeEntries(string currentKey, string localFilePath)
+    {
+        string claudePrefix = string.IsNullOrWhiteSpace(_settings.ClaudeDestinationPrefix)
+            ? "claude-md-unversioned"
+            : _settings.ClaudeDestinationPrefix.Trim('/');
+        lock (_hashLock)
+        {
+            foreach (var (key, entry) in _hashIndex)
+            {
+                if (string.Equals(key, currentKey, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(entry.LocalFilePath, localFilePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isClaudeEntry = key.StartsWith(claudePrefix, StringComparison.OrdinalIgnoreCase) ||
+                                     (entry.DriveRelativePath?.StartsWith(claudePrefix, StringComparison.OrdinalIgnoreCase) ?? false);
+                if (isClaudeEntry && !string.Equals(entry.SupersededByKey, currentKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry.SupersededByKey = currentKey;
+                    _hashIndexDirty = true;
+                }
+            }
+        }
     }
 
     public sealed record UploadCandidate(string FilePath, string FileName, string RelativePath, string HashKey, string Hash, FileInfo Info, bool IsNew = false);
@@ -2060,7 +2165,26 @@ public partial class DriveSyncService : IDriveSyncService, IDisposable
                 if (!match || string.IsNullOrWhiteSpace(localPath))
                     continue;
 
-                if (!File.Exists(localPath))
+                bool isSuperseded = !string.IsNullOrEmpty(entry.SupersededByKey) && snapshot.ContainsKey(entry.SupersededByKey);
+                if (isSuperseded && File.Exists(localPath))
+                {
+                    // The local file still exists but is now synced under a newer Drive path.
+                    orphans.Add(new DriveOrphanItem
+                    {
+                        HashKey = key,
+                        LocalFilePath = localPath,
+                        FileName = Path.GetFileName(localPath),
+                        DriveRelativePath = driveRelativePath,
+                        FileId = entry.FileId,
+                        FileSize = entry.FileSize,
+                        LastWriteTimeUtc = entry.LastWriteTimeUtcTicks > 0
+                            ? new DateTime(entry.LastWriteTimeUtcTicks, DateTimeKind.Utc)
+                            : null,
+                        RenamedToPath = localPath,
+                        IsSelected = true
+                    });
+                }
+                else if (!File.Exists(localPath))
                 {
                     string? renamedTo = null;
                     if (!string.IsNullOrEmpty(entry.Hash) && activeFileByHash.TryGetValue(entry.Hash, out var existingPath))

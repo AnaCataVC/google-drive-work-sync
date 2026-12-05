@@ -265,13 +265,64 @@ public partial class ContextDiscoveryViewModel : ObservableObject
             {
                 foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, changedFilter.Category, StringComparison.OrdinalIgnoreCase)))
                 {
-                    candidate.IsSelected = changedFilter.IsChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                    candidate.IsSelected = changedFilter.IsChecked && IsSelectedByDefault(candidate);
                 }
             });
         }
 
         ApplyCategoryFilter();
         UpdateSelectionState();
+    }
+
+    private bool IsSelectedByDefault(ClaudeDiscoveryCandidate candidate)
+        => !candidate.IsTrackedByGit &&
+           candidate.SyncStatus != CandidateSyncStatus.UpToDate &&
+           !(_driveSyncService.Settings?.IsClaudeFileExcluded(candidate.FilePath) ?? false);
+
+    /// <summary>
+    /// Remembers files the user unchecked (or re-checked) one by one or by group, so the next
+    /// rediscovery, including the scheduled one, keeps them out of the sync. Bulk commands such as
+    /// "Deseleccionar todo" stay transient on purpose.
+    /// </summary>
+    private void PersistFileExclusions(IEnumerable<ClaudeDiscoveryCandidate> changedCandidates)
+    {
+        var settings = _driveSyncService.Settings;
+        if (settings == null) return;
+
+        var excluded = new HashSet<string>(settings.ClaudeExcludedFiles ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+        bool modified = false;
+        foreach (var candidate in changedCandidates)
+        {
+            modified |= candidate.IsSelected ? excluded.Remove(candidate.FilePath) : excluded.Add(candidate.FilePath);
+        }
+        if (!modified) return;
+
+        SaveFileExclusions(settings, excluded);
+    }
+
+    private void PruneMissingFileExclusions()
+    {
+        var settings = _driveSyncService.Settings;
+        if (settings?.ClaudeExcludedFiles == null || settings.ClaudeExcludedFiles.Count == 0) return;
+
+        var remaining = new HashSet<string>(settings.ClaudeExcludedFiles.Where(File.Exists), StringComparer.OrdinalIgnoreCase);
+        if (remaining.Count == settings.ClaudeExcludedFiles.Count) return;
+
+        SaveFileExclusions(settings, remaining);
+    }
+
+    private void SaveFileExclusions(DriveSyncSettings settings, HashSet<string> excluded)
+    {
+        _suppressSettingsSync = true;
+        try
+        {
+            settings.ClaudeExcludedFiles = excluded.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToList();
+            _driveSyncService.UpdateSettings(settings);
+        }
+        finally
+        {
+            _suppressSettingsSync = false;
+        }
     }
 
     private void PersistDisabledCategories()
@@ -329,7 +380,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
                             filter.IsChecked = shouldBeChecked;
                             foreach (var candidate in Candidates.Where(c => string.Equals(c.Category, filter.Category, StringComparison.OrdinalIgnoreCase)))
                             {
-                                candidate.IsSelected = shouldBeChecked && !candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate;
+                                candidate.IsSelected = shouldBeChecked && IsSelectedByDefault(candidate);
                             }
                         }
                     }
@@ -453,6 +504,8 @@ public partial class ContextDiscoveryViewModel : ObservableObject
 
             await DiagnosticLogger.RunOnUIThreadAsync(() =>
             {
+                PruneMissingFileExclusions();
+
                 foreach (var oldCandidate in Candidates)
                 {
                     oldCandidate.PropertyChanged -= OnCandidatePropertyChanged;
@@ -753,9 +806,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         {
             foreach (var candidate in Candidates)
             {
-                candidate.IsSelected = !candidate.IsTrackedByGit &&
-                                       candidate.SyncStatus != CandidateSyncStatus.UpToDate &&
-                                       IsCategoryEnabled(candidate.Category);
+                candidate.IsSelected = IsSelectedByDefault(candidate) && IsCategoryEnabled(candidate.Category);
             }
         });
         UpdateSelectionState();
@@ -792,7 +843,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
                 foreach (var filter in CategoryFilters) filter.IsChecked = true;
                 foreach (var candidate in Candidates)
                 {
-                    if (!candidate.IsTrackedByGit && candidate.SyncStatus != CandidateSyncStatus.UpToDate)
+                    if (IsSelectedByDefault(candidate))
                     {
                         candidate.IsSelected = true;
                     }
@@ -823,6 +874,7 @@ public partial class ContextDiscoveryViewModel : ObservableObject
         {
             foreach (var candidate in group) candidate.IsSelected = isSelected;
         });
+        PersistFileExclusions(group);
         UpdateSelectionState();
     }
 
@@ -861,6 +913,11 @@ public partial class ContextDiscoveryViewModel : ObservableObject
     {
         if (_suppressCandidateSelectionUpdates || IsSyncingToDrive)
             return;
+
+        if (e.PropertyName == nameof(ClaudeDiscoveryCandidate.IsSelected) && sender is ClaudeDiscoveryCandidate toggled)
+        {
+            PersistFileExclusions(new[] { toggled });
+        }
 
         if (e.PropertyName is nameof(ClaudeDiscoveryCandidate.IsSelected) or nameof(ClaudeDiscoveryCandidate.SyncStatus))
         {

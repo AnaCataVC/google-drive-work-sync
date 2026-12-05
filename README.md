@@ -58,7 +58,9 @@ Crafted around native Windows 11 Fluent Design with Mica backdrop materials, sys
 ### 5. Claude AI Context Discovery & Backup
 - **Multi-Level Workspace BFS:** Performs breadth-first traversal (levels 1–6) across developer directories, identifying Claude project instructions (`CLAUDE.md`), agent skills, subagent prompts, hooks, and mods (`~/.claude/mods/`).
 - **Full Parity for Duplicates & Orphans:** Scans discovered Claude candidates against the 3-tier duplicate engine and reconciles orphaned remote context backups against local filesystem state.
-- **Git Root & Worktree Exclusion:** Traversal detects both standard Git repository roots (`.git` directory) and linked worktrees (`.git` pointer file), skipping them to prevent tracked documentation from being treated as untracked files.
+- **Nested Repositories & Worktree Exclusion:** Traversal walks into nested Git repositories to back up their untracked Claude files (`CLAUDE.local.md`, `.claude/settings.local.json`, `.mcp.json`), while `git ls-files` drops tracked ones. Linked worktrees and submodules (`.git` pointer file) are skipped.
+- **Collision-Free Drive Layout:** Each file's Drive path derives from its real location: repositories by their home-relative path, project `.claude` folders by their path under the scan root, and everything from `~/.claude` under the global config bucket. Files moved to a new Drive path are offered for cleanup as orphans.
+- **Persistent Per-File Selection:** Files unchecked individually or by group stay deselected in later scans, including scheduled syncs.
 - **Three-Tiered Secret Filter:** Employs a fail-closed defense: blacklisted secret filenames (`.env`, `credentials.json`, `id_rsa`), regex scans across the first 64 KB for PAT/SSH/OAuth tokens, and recursive sanitization of MCP configuration files before sync staging.
 - **Git Tracking Awareness:** Batched `git ls-files` queries distinguish versioned documentation from uncommitted local scratchpads.
 
