@@ -4,7 +4,7 @@
 
 #define MyAppName "Google Drive Work Sync"
 #ifndef MyAppVersion
-#define MyAppVersion "1.12.0"
+#define MyAppVersion "1.12.1"
 #endif
 #define MyAppPublisher "AnaCataVC"
 #define MyAppURL "https://github.com/AnaCataVC/google-drive-work-sync"
